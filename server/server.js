@@ -1,0 +1,211 @@
+/* JIDYAN sync server — one Node.js file, no dependencies.
+ * Connects the three apps: management (admin), staff, and the trainee/researcher portal.
+ *   PORT=8080 DATA_DIR=./data node server.js
+ * Data is kept in DATA_DIR/db.json (+ DATA_DIR/files/), written atomically. Put it behind HTTPS (see README).
+ */
+"use strict";
+const http=require("http"),fs=require("fs"),path=require("path"),crypto=require("crypto");
+const PORT=+process.env.PORT||8080,DATA=path.resolve(process.env.DATA_DIR||path.join(__dirname,"data")),WEB=path.join(__dirname,"web");
+const MAX_BODY=40*1024*1024,SES_TTL=30*24*3600e3;
+fs.mkdirSync(path.join(DATA,"files"),{recursive:true});
+
+/* ---------- storage ---------- */
+const EMPTY=()=>({v:1,users:{},sessions:{},members:{},docs:{},pkgs:{},seq:{},audit:[],catalog:null});
+let DB=EMPTY();try{DB={...EMPTY(),...JSON.parse(fs.readFileSync(path.join(DATA,"db.json"),"utf8"))}}catch(e){if(e.code!=="ENOENT"){console.error("db.json unreadable:",e.message);process.exit(1)}}
+let saveT=null;
+function persist(now){clearTimeout(saveT);const w=()=>{const f=path.join(DATA,"db.json"),tmp=f+".tmp";fs.writeFileSync(tmp,JSON.stringify(DB));fs.renameSync(tmp,f)};if(now)w();else saveT=setTimeout(w,300)}
+process.on("SIGTERM",()=>{persist(true);process.exit(0)});process.on("SIGINT",()=>{persist(true);process.exit(0)});
+const col=c=>DB.docs[c]||(DB.docs[c]={});
+const fileP=k=>path.join(DATA,"files",crypto.createHash("sha256").update(k).digest("hex")+".json");
+
+/* ---------- helpers ---------- */
+const rid=(n=16)=>crypto.randomBytes(n).toString("hex");
+const now=()=>Date.now();
+const year=()=>new Date().getFullYear();
+const norm=u=>String(u||"").trim().toLowerCase().replace(/\s+/g,"");
+const UNRE=/^[\p{L}\p{N}_.-]{3,24}$/u;
+function hashPw(pw,salt=rid(16)){return {s:salt,h:crypto.scryptSync(String(pw),salt,32).toString("hex")}}
+function pwOk(u,pw){if(!u||!u.pw)return false;const h=crypto.scryptSync(String(pw),u.pw.s,32);return crypto.timingSafeEqual(h,Buffer.from(u.pw.h,"hex"))}
+function nextNo(prefix){const k=prefix+year();DB.seq[k]=(+DB.seq[k]||0)+1;return prefix+"-"+year()+"-"+String(DB.seq[k]).padStart(4,"0")}
+function audit(who,act,col,id,txt,app){DB.audit.unshift({at:now(),who,act,col:col||"",id:id||"",txt:String(txt||"").slice(0,200),app:app||""});if(DB.audit.length>5000)DB.audit.length=5000}
+
+/* org helpers: roles come from the org document (written only by admins) */
+const org=()=>col("org").jedian||{people:[]};
+const P=id=>(org().people||[]).find(p=>p.id===id);
+const isTop=p=>!!p&&(!p.m||!P(p.m));
+const isAdminP=pid=>{const p=P(pid);return !!p&&(isTop(p)||p.role==="admin")};
+function above(a,b){let x=P(P(b)?.m),g=0;while(x&&g++<80){if(x.id===a)return true;x=P(x.m)}return false}
+const hasReports=pid=>(org().people||[]).some(p=>p.m===pid);
+const PDEF={verify:"dir",enroll:"rg",cert:"ci",research:"pm"};
+function handler(k){const pt=col("jportal").pt||{},id=(pt.cfg||{})[k]||PDEF[k];if(P(id))return id;return (org().people||[]).find(isTop)?.id||""}
+function ptAllowed(pid){if(isAdminP(pid)||hasReports(pid))return true;
+ for(const k of ["verify","enroll","cert","research"]){const h=handler(k);if(h===pid||above(pid,h))return true}
+ const pt=col("jportal").pt||{};return Object.values(pt.reqs||{}).some(r=>r.rv===pid)}
+const canCert=pid=>isAdminP(pid)||["issue","approve"].includes(P(pid)?.cert);
+
+/* ---------- HTTP plumbing ---------- */
+function send(res,code,obj,hdr){const b=obj===undefined?"":JSON.stringify(obj);res.writeHead(code,{"Content-Type":"application/json; charset=utf-8","Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"Authorization, Content-Type, X-App","Access-Control-Allow-Methods":"GET, POST, PUT, PATCH, DELETE, OPTIONS","Cache-Control":"no-store",...(hdr||{})});res.end(b)}
+const E=(res,code,msg,extra)=>send(res,code,{error:msg,...(extra||{})});
+function body(req){return new Promise((ok,no)=>{let n=0;const ch=[];req.on("data",c=>{n+=c.length;if(n>MAX_BODY){no(Object.assign(new Error("too large"),{code:413}));req.destroy();return}ch.push(c)});req.on("end",()=>{if(!n)return ok({});try{ok(JSON.parse(Buffer.concat(ch).toString("utf8")))}catch(e){no(Object.assign(new Error("bad json"),{code:400}))}});req.on("error",no)})}
+const tokOf=(req,u)=>{const h=req.headers.authorization||"";return h.startsWith("Bearer ")?h.slice(7):(u.searchParams.get("tok")||"")};
+function staff(req,u){const t=tokOf(req,u),s=t&&DB.sessions[t];if(!s||s.exp<now())return null;const usr=DB.users[s.uid];if(!usr||usr.st!=="active")return null;s.exp=now()+SES_TTL;return {tok:t,u:usr,pid:usr.pid,adm:isAdminP(usr.pid),app:s.app}}
+function member(req,u){const t=tokOf(req,u);if(!t)return null;const h=crypto.createHash("sha256").update(t).digest("hex");return Object.values(DB.members).find(m=>m.th===h)||null}
+const pub=usr=>({id:usr.id,u:usr.u,pid:usr.pid||"",no:usr.no||"",st:usr.st,role:isAdminP(usr.pid)?"admin":"staff",created:usr.created,lastIn:usr.lastIn||0,note:usr.note||""});
+
+/* ---------- live events (SSE) ---------- */
+const CLIENTS=new Set();
+function sse(req,res,who){res.writeHead(200,{"Content-Type":"text/event-stream","Cache-Control":"no-store","Connection":"keep-alive","Access-Control-Allow-Origin":"*","X-Accel-Buffering":"no"});res.write("retry: 3000\n\n");
+ const c={res,who};CLIENTS.add(c);const ka=setInterval(()=>res.write(": ka\n\n"),25000);req.on("close",()=>{clearInterval(ka);CLIENTS.delete(c)})}
+function emit(ev,filter){const m="data: "+JSON.stringify(ev)+"\n\n";for(const c of CLIENTS){try{if(filter(c.who))c.res.write(m)}catch(e){}}}
+
+/* access rules per collection */
+function canRead(w,c,id,d){if(!w||w.kind!=="staff")return false;const pid=w.pid;if(w.adm)return true;
+ switch(c){case "org":case "jcerts":return true;
+  case "jtasks":return !d||d.who===pid||d.by===pid||above(pid,d.who);
+  case "jportal":return ptAllowed(pid);
+  case "jstaff":return id===pid;
+  case "jsreq":return !d||d.from===pid||above(pid,d.from);
+  case "jjoin":return false;
+  default:return false}}
+function readable(w,c,id,d){return canRead(w,c,id,d)}
+function canWrite(w,c,id,old,nw){const pid=w.pid;if(w.adm)return c!=="jjoin";
+ switch(c){case "org":return true; /* non-admins cannot change people or identity — enforced in put() */
+  case "jtasks":{const ok=d=>!d||d.who===pid||d.by===pid||above(pid,d.who);return ok(old)&&(nw===null?(!old||(old.by===pid&&old.src!=="auto")||above(pid,old.who)):ok(nw))}
+  case "jcerts":return canCert(pid);
+  case "jportal":return ptAllowed(pid);
+  case "jstaff":return id===pid;
+  case "jsreq":if(nw===null)return false;if(old&&old.from!==pid)return false;if(nw.from!==pid)return false;if(old&&old.st!=="new")return false;return ["new","cancel"].includes(nw.st);
+  default:return false}}
+function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
+ if(nw!==null&&(typeof nw!=="object"||Array.isArray(nw)))return [400,"bad doc"];
+ if(!canWrite(w,c,id,old,nw))return [403,"forbidden"];
+ if(c==="org"&&nw){nw={...nw};const o=old||{};if(!w.adm){["people","name","about","name_en","about_en"].forEach(k=>{if(k in o)nw[k]=o[k];else delete nw[k]})}
+  nw.people=(nw.people||[]).map(p=>{const q={...p};delete q.pw;delete q.pinh;const usr=Object.values(DB.users).find(x=>x.pid===q.id);if(usr){q.no=usr.no;q.u=usr.u}else{delete q.u}return q})}
+ if(nw===null)delete C[id];else C[id]={...nw,id:nw.id||id};
+ const by=P(w.pid)?.n||w.u?.u||"";
+ audit(by,nw===null?"delete":old?"update":"create",c,id,summ(c,nw||old),app||w.app);
+ persist();
+ const d=nw===null?null:C[id];
+ emit({t:"doc",c,id,d},cw=>cw.kind==="staff"&&readable(cw,c,id,d||old));
+ if(c==="org"||c==="jportal")emit({t:"acl"},cw=>cw.kind==="staff");
+ return [200,d]}
+function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jsreq")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
+
+/* ---------- routes ---------- */
+async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M=req.method;
+ if(M==="OPTIONS")return send(res,204);
+ if(!p.startsWith("/api/"))return statik(p,res);
+ const ip=(req.headers["x-forwarded-for"]||req.socket.remoteAddress||"").split(",")[0].trim();
+ if(p==="/api/health")return send(res,200,{ok:true,name:"jidyan",setup:!Object.keys(DB.users).length,t:now()});
+
+ /* --- first run: create the first admin + the organisation --- */
+ if(p==="/api/setup"&&M==="POST"){if(Object.keys(DB.users).length)return E(res,409,"already set up");const b=await body(req),un=norm(b.u);
+  if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});if(String(b.pw||"").length<6)return E(res,400,"short password",{code:"pw"});
+  const n=String(b.n||"").trim();if(!n)return E(res,400,"name required",{code:"n"});
+  const pid="p"+rid(5),uid="u"+rid(6),no=nextNo("JDE");
+  const person={id:pid,n,ne:String(b.ne||"").trim(),t:String(b.t||"").trim()||"المدير العام",te:String(b.te||"").trim(),dp:String(b.dp||"").trim()||"الإدارة العليا",m:"",cert:"approve",r:[],k:[],no,u:un};
+  col("org").jedian={name:String(b.org||"مؤسسة جديان"),about:String(b.about||"للبحث العلمي والتدريب"),name_en:"Jidyan Foundation",about_en:"Scientific Research & Training",since:new Date().toISOString().slice(0,10),people:[person],tpls:[]};
+  DB.users[uid]={id:uid,u:un,pw:hashPw(b.pw),pid,no,st:"active",created:now(),lastIn:now()};
+  col("jstaff")[pid]={id:pid,p:{n4:n,ne:person.ne},at:now()};
+  const tok=rid(24);DB.sessions[tok]={uid,exp:now()+SES_TTL,app:"admin"};audit(n,"setup","org","jedian","first admin "+un+" "+no,"admin");persist(true);
+  return send(res,200,{tok,me:pub(DB.users[uid])})}
+
+ /* --- staff accounts --- */
+ if(p==="/api/login"&&M==="POST"){const b=await body(req),un=norm(b.u),k=ip+"|"+un;LIM[k]=LIM[k]||{n:0,t:0};
+  if(LIM[k].n>=5&&now()-LIM[k].t<30000)return E(res,429,"wait",{code:"wait",s:Math.ceil((30000-(now()-LIM[k].t))/1000)});
+  const usr=Object.values(DB.users).find(x=>x.u===un);
+  if(!usr||!pwOk(usr,b.pw||"")){LIM[k].n++;LIM[k].t=now();return E(res,401,"bad credentials",{code:"bad"})}
+  LIM[k].n=0;
+  if(usr.st==="pending")return E(res,403,"pending",{code:"pending"});
+  if(usr.st==="rejected")return E(res,403,"rejected",{code:"rejected",note:usr.note||""});
+  if(usr.st!=="active")return E(res,403,"disabled",{code:"off"});
+  if(b.app==="admin"&&!isAdminP(usr.pid))return E(res,403,"admins only",{code:"notadmin"});
+  const tok=rid(24);DB.sessions[tok]={uid:usr.id,exp:now()+SES_TTL,app:b.app||""};usr.lastIn=now();
+  for(const [t,s] of Object.entries(DB.sessions))if(s.exp<now())delete DB.sessions[t];
+  audit(P(usr.pid)?.n||usr.u,"login","","",usr.u+" ("+(b.app||"?")+")",b.app);persist();return send(res,200,{tok,me:pub(usr)})}
+ if(p==="/api/join"&&M==="POST"){const b=await body(req),un=norm(b.u);
+  if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});if(String(b.pw||"").length<6)return E(res,400,"short password",{code:"pw"});
+  if(Object.values(DB.users).some(x=>x.u===un))return E(res,409,"username taken",{code:"taken"});
+  const n=String(b.n||"").trim();if(n.split(/\s+/).length<2)return E(res,400,"name",{code:"n"});
+  const uid="u"+rid(6),j={id:uid,n,ne:String(b.ne||"").trim(),t:String(b.t||"").trim(),dp:String(b.dp||"").trim(),ph:String(b.ph||"").trim(),em:String(b.em||"").trim(),note:String(b.note||"").slice(0,1000),photo:typeof b.photo==="string"&&b.photo.startsWith("data:image/")&&b.photo.length<400000?b.photo:"",at:now(),u:un,st:"new"};
+  DB.users[uid]={id:uid,u:un,pw:hashPw(b.pw),pid:"",no:"",st:"pending",created:now()};col("jjoin")[uid]=j;
+  audit(n,"join","jjoin",uid,un+" · "+j.t,"staff");persist();
+  emit({t:"doc",c:"jjoin",id:uid,d:j},w=>w.kind==="staff"&&w.adm);return send(res,200,{ok:true})}
+ if(p==="/api/me"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");return send(res,200,{me:pub(w.u)})}
+ if(p==="/api/logout"&&M==="POST"){const t=tokOf(req,u);delete DB.sessions[t];persist();return send(res,200,{ok:true})}
+ if(p==="/api/password"&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");const b=await body(req);
+  if(!pwOk(w.u,b.cur||""))return E(res,403,"wrong current password",{code:"cur"});if(String(b.pw||"").length<6)return E(res,400,"short",{code:"pw"});
+  w.u.pw=hashPw(b.pw);for(const [t,s] of Object.entries(DB.sessions))if(s.uid===w.u.id&&t!==w.tok)delete DB.sessions[t];audit(P(w.pid)?.n,"password","","",w.u.u,w.app);persist();return send(res,200,{ok:true})}
+
+ /* --- admin: users & join requests --- */
+ if(p==="/api/users"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!w.adm)return E(res,403,"forbidden");return send(res,200,Object.values(DB.users).map(pub))}
+ let m=p.match(/^\/api\/users\/([\w-]+)\/(approve|reject|set)$/);
+ if(m&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!w.adm)return E(res,403,"forbidden");const usr=DB.users[m[1]];if(!usr)return E(res,404,"no user");const b=await body(req),by=P(w.pid)?.n||"";
+  if(m[2]==="approve"){if(usr.st!=="pending")return E(res,409,"not pending");const j=col("jjoin")[usr.id]||{};const o=org();const ps=b.person||{};
+   let pid=ps.id&&P(ps.id)&&!Object.values(DB.users).some(x=>x.pid===ps.id)?ps.id:"p"+rid(5);
+   usr.no=usr.no||nextNo("JDE");usr.pid=pid;usr.st="active";
+   const old=P(pid)||{r:[],k:[]};const person={...old,id:pid,n:String(ps.n||j.n||old.n||"").trim(),ne:String(ps.ne??j.ne??old.ne??"").trim(),t:String(ps.t||j.t||old.t||"").trim(),te:String(ps.te??old.te??""),dp:String(ps.dp||j.dp||old.dp||"").trim(),m:ps.m&&P(ps.m)?ps.m:(old.m||(o.people.find(isTop)?.id||"")),role:ps.role==="admin"?"admin":"",cert:["issue","approve"].includes(ps.cert)?ps.cert:"",no:usr.no,u:usr.u,r:old.r||[],k:old.k||[]};
+   o.people=old.id?o.people.map(x=>x.id===pid?person:x):[...o.people,person];col("org").jedian=o;
+   const sp=col("jstaff")[pid]||{id:pid,p:{}};sp.p={n4:j.n,ne:j.ne,ph:j.ph,em:j.em,...sp.p};if(j.photo&&!sp.photo)sp.photo=j.photo;sp.at=now();col("jstaff")[pid]=sp;
+   j.st="approved";j.by=by;j.dec=now();j.no=usr.no;j.pid=pid;
+   audit(by,"approve","jjoin",usr.id,usr.u+" → "+usr.no+" · "+person.n,w.app);persist();
+   emit({t:"doc",c:"org",id:"jedian",d:o},cw=>cw.kind==="staff");emit({t:"doc",c:"jjoin",id:usr.id,d:j},cw=>cw.kind==="staff"&&cw.adm);emit({t:"acl"},cw=>cw.kind==="staff");
+   return send(res,200,{me:pub(usr),person})}
+  if(m[2]==="reject"){if(usr.st!=="pending")return E(res,409,"not pending");usr.st="rejected";usr.note=String(b.note||"").slice(0,500);const j=col("jjoin")[usr.id];if(j){j.st="rejected";j.by=by;j.dec=now();j.fbk=usr.note}
+   audit(by,"reject","jjoin",usr.id,usr.u+" · "+usr.note,w.app);persist();if(j)emit({t:"doc",c:"jjoin",id:usr.id,d:j},cw=>cw.kind==="staff"&&cw.adm);return send(res,200,{me:pub(usr)})}
+  if(m[2]==="set"){if(b.pw!=null){if(String(b.pw).length<6)return E(res,400,"short",{code:"pw"});usr.pw=hashPw(b.pw);for(const [t,s] of Object.entries(DB.sessions))if(s.uid===usr.id)delete DB.sessions[t]}
+   if(b.st){if(!["active","off"].includes(b.st)||usr.st==="pending"||usr.st==="rejected")return E(res,400,"bad state");if(usr.id===w.u.id&&b.st!=="active")return E(res,400,"self",{code:"self"});
+    if(b.st==="off"&&isAdminP(usr.pid)&&!Object.values(DB.users).some(x=>x.id!==usr.id&&x.st==="active"&&isAdminP(x.pid)))return E(res,400,"last admin",{code:"lastadm"});
+    usr.st=b.st;if(b.st==="off")for(const [t,s] of Object.entries(DB.sessions))if(s.uid===usr.id)delete DB.sessions[t]}
+   audit(by,"account","users",usr.id,usr.u+(b.pw!=null?" · password reset":"")+(b.st?" · "+b.st:""),w.app);persist();return send(res,200,{me:pub(usr)})}}
+ if(p==="/api/audit"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!w.adm)return E(res,403,"forbidden");const n=Math.min(2000,+u.searchParams.get("n")||300);return send(res,200,DB.audit.slice(0,n))}
+
+ /* --- documents --- */
+ if(p==="/api/events"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");return sse(req,res,{kind:"staff",uid:w.u.id,get pid(){return DB.users[w.u.id]?.pid},get adm(){return isAdminP(DB.users[w.u.id]?.pid)},get u(){return DB.users[w.u.id]}})}
+ m=p.match(/^\/api\/c\/(\w+)$/);
+ if(m&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");const c=m[1],W={kind:"staff",...w};const out={};for(const [id,d] of Object.entries(col(c)))if(readable(W,c,id,d))out[id]=d;return send(res,200,out)}
+ m=p.match(/^\/api\/d\/(\w+)\/([\w.-]+)$/);
+ if(m){const w=staff(req,u);if(!w)return E(res,401,"auth");const W={kind:"staff",...w},[,c,id]=m;
+  if(M==="GET"){const d=col(c)[id];if(!readable(W,c,id,d))return E(res,403,"forbidden");return d?send(res,200,d):E(res,404,"none")}
+  if(M==="PUT"||M==="PATCH"){const b=await body(req);const nw=M==="PATCH"?{...(col(c)[id]||{}),...b}:b;const [code,d]=put(W,c,id,nw,req.headers["x-app"]);return code===200?send(res,200,d):E(res,code,d)}
+  if(M==="DELETE"){const [code,d]=put(W,c,id,null,req.headers["x-app"]);return code===200?send(res,200,{ok:true}):E(res,code,d)}}
+
+ /* --- files (attachments, photos) --- */
+ m=p.match(/^\/api\/f\/(.+)$/);
+ if(m){const key=decodeURIComponent(m[1]),w=staff(req,u),mb=!w&&member(req,u);
+  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(/^(rf|ph)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
+  if(!w)return E(res,401,"auth");if(!allowed())return E(res,403,"forbidden");
+  if(M==="GET"){try{return send(res,200,JSON.parse(fs.readFileSync(fileP(key),"utf8")))}catch(e){return E(res,404,"none")}}
+  if(M==="PUT"){const b=await body(req);if(typeof b.b64!=="string")return E(res,400,"b64");fs.writeFileSync(fileP(key),JSON.stringify({name:String(b.name||"file").slice(0,160),mime:String(b.mime||""),b64:b.b64}));return send(res,200,{ok:true})}}
+
+ /* --- portal members --- */
+ if(p==="/api/m/register"&&M==="POST"){const b=await body(req),un=norm(b.user),id=String(b.id||"");
+  if(!/^(TR|RS)-\d\d-[0-9A-Z]{6}$/.test(id))return E(res,400,"bad id");if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});
+  if(DB.members[id])return E(res,409,"exists",{code:"exists"});if(Object.values(DB.members).some(x=>x.user===un))return E(res,409,"username taken",{code:"taken"});
+  const tok=rid(24);DB.members[id]={id,user:un,th:crypto.createHash("sha256").update(tok).digest("hex"),created:now()};audit("@"+un,"m_register","members",id,un,"portal");persist();return send(res,200,{tok})}
+ if(p==="/api/m/user"&&M==="GET"){const un=norm(u.searchParams.get("u"));return send(res,200,{free:UNRE.test(un)&&!Object.values(DB.members).some(x=>x.user===un)})}
+ if(p==="/api/m/pkg"&&M==="POST"){const mb=member(req,u);if(!mb)return E(res,401,"auth");const b=await body(req);
+  if(b.kind!=="jidyan.pkg"||b.member?.id!==mb.id)return E(res,400,"bad package");
+  const id="k"+now().toString(36)+rid(3);DB.pkgs[id]={id,mid:mb.id,user:mb.user,at:now(),n:(b.items||[]).length,body:b};mb.last=now();
+  audit("@"+mb.user,"m_send","pkgs",id,(b.items||[]).map(i=>i.k).join(",")||"profile","portal");persist();
+  emit({t:"pkg",id},w=>w.kind==="staff"&&ptAllowed(w.pid));return send(res,200,{ok:true,id})}
+ if(p==="/api/m/catalog"&&M==="GET"){return DB.catalog?send(res,200,DB.catalog):E(res,404,"none")}
+ if(p==="/api/m/events"&&M==="GET"){const mb=member(req,u);if(!mb)return E(res,401,"auth");return sse(req,res,{kind:"member",id:mb.id})}
+ /* staff side of the portal queue */
+ if(p==="/api/pkgs"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");return send(res,200,Object.values(DB.pkgs).filter(k=>!k.done).map(({body,...k})=>k))}
+ m=p.match(/^\/api\/pkgs\/([\w]+)\/(claim|done)$/);
+ if(m&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");const k=DB.pkgs[m[1]];if(!k||k.done)return E(res,404,"none");
+  if(m[2]==="claim"){if(k.claim&&k.claim.uid!==w.u.id&&now()-k.claim.at<120000)return E(res,409,"claimed");k.claim={uid:w.u.id,at:now()};return send(res,200,k.body)}
+  k.done=now();k.by=w.u.id;const body_=k.body;delete k.body;audit(P(w.pid)?.n,"import","pkgs",k.id,"@"+k.user,w.app);persist();
+  for(const [id,x] of Object.entries(DB.pkgs))if(x.done&&now()-x.done>30*864e5)delete DB.pkgs[id];return send(res,200,{ok:true})}
+ if(p==="/api/catalog"&&M==="PUT"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");const b=await body(req);
+  if(b.kind!=="jidyan.catalog")return E(res,400,"bad catalog");DB.catalog=b;persist();emit({t:"cat",at:b.at},cw=>cw.kind==="member");return send(res,200,{ok:true})}
+ return E(res,404,"not found")}
+const LIM={};
+
+/* optional static hosting of the web builds: web/admin, web/staff, web/portal */
+const MIME={".html":"text/html; charset=utf-8",".js":"text/javascript",".css":"text/css",".woff2":"font/woff2",".png":"image/png",".svg":"image/svg+xml",".json":"application/json"};
+function statik(p,res){if(p==="/")p="/index.html";const f=path.join(WEB,path.normalize(p).replace(/^(\.\.[/\\])+/,""));
+ if(!f.startsWith(WEB))return E(res,403,"no");fs.readFile(fs.existsSync(f)&&fs.statSync(f).isDirectory()?path.join(f,"index.html"):f,(e,b)=>{if(e){res.writeHead(404,{"Content-Type":"text/plain"});return res.end("JIDYAN server")}res.writeHead(200,{"Content-Type":MIME[path.extname(f)]||"application/octet-stream"});res.end(b)})}
+
+http.createServer((req,res)=>{route(req,res).catch(e=>{if(!res.headersSent)E(res,e.code===413?413:e.code===400?400:500,e.code?e.message:"server error");if(!e.code)console.error(e)})}).listen(PORT,()=>console.log("JIDYAN server on :"+PORT+" data="+DATA));
