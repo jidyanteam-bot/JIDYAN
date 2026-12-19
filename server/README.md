@@ -19,9 +19,9 @@ PORT=9000 DATA_DIR=/srv/jidyan node server.js
 
 بعد ذلك ضع في التطبيقات العنوان `http://<IP-الجهاز>:8080`. التطبيقات تقبل `http` لتسهيل التجربة، لكن استخدم `https` في التشغيل الفعلي.
 
-## النشر على Render (الأسهل، بدون إدارة سيرفر)
+## النشر على Render كخدمة Docker (الأسهل، بدون إدارة سيرفر)
 
-الملف `render.yaml` في جذر المستودع يجهّز كل شيء تلقائياً.
+الملف `render.yaml` في جذر المستودع يجهّز كل شيء تلقائياً: خدمة **Web Service** من نوع **Docker**، تُبنى من `server/Dockerfile`.
 
 1. ادمج طلب الدمج في الفرع `main`.
 2. من حساب Render افتح: **New ← Blueprint**، واربط حساب GitHub، ثم اختر المستودع `JIDYAN`، ثم **Apply**. أو استخدم الزر:
@@ -38,6 +38,24 @@ PORT=9000 DATA_DIR=/srv/jidyan node server.js
 
 كل دفع (push) إلى `main` يعيد النشر تلقائياً، والبيانات تبقى على القرص. للنسخ الاحتياطي: **Disks ← Snapshots** في لوحة Render، وهي يومية تلقائياً.
 
+**بدون Blueprint (يدوياً):** إن أردت إنشاء الخدمة بنفسك من **New ← Web Service**، اختر المستودع ثم اضبط:
+
+| الإعداد | القيمة |
+|---|---|
+| Language | `Docker` |
+| Root Directory | `server` |
+| Dockerfile Path | `./Dockerfile` |
+| Health Check Path | `/api/health` |
+| Environment | `DATA_DIR=/var/data` |
+| Disk | Mount path `/var/data`، الحجم 1GB |
+
+## تشغيل الصورة بـ Docker مباشرة
+
+```bash
+docker build -t jidyan-server ./server
+docker run -d --name jidyan --restart unless-stopped -p 8080:8080 -v jidyan-data:/var/data jidyan-server
+```
+
 ## التشغيل الفعلي على VPS مع نطاق وHTTPS (موصى به)
 
 1. وجّه سجل DNS من نوع A لنطاقك (مثل `app.jidyan.org`) إلى عنوان السيرفر.
@@ -45,7 +63,7 @@ PORT=9000 DATA_DIR=/srv/jidyan node server.js
 3. شغّل الأوامر التالية:
 
 ```bash
-mkdir -p data && sudo chown 1000:1000 data     # الحاوية تعمل بمستخدم غير root
+mkdir -p data
 docker compose up -d --build
 ```
 
