@@ -1,0 +1,9 @@
+{
+  "name": "jidyan-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "JIDYAN sync server: connects the management, staff and portal apps live",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}

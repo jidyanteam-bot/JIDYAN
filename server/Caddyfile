@@ -1,0 +1,6 @@
+# Replace with your own domain (its DNS A record must point to this server).
+jidyan.example.com {
+	reverse_proxy jidyan:8080 {
+		flush_interval -1
+	}
+}

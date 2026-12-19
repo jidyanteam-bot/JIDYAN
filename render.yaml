@@ -1,0 +1,24 @@
+# Render Blueprint for the JIDYAN sync server (server/).
+# Render → New → Blueprint → pick this repository. Render sets PORT itself.
+# The persistent disk keeps db.json and uploaded files across deploys and restarts
+# (disks need a paid instance type; without one, all data is lost on every deploy).
+services:
+  - type: web
+    name: jidyan-server
+    runtime: node
+    rootDir: server
+    plan: starter
+    region: frankfurt
+    buildCommand: "echo no dependencies"
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: DATA_DIR
+        value: /var/data
+      - key: NODE_VERSION
+        value: "22"
+    disk:
+      name: jidyan-data
+      mountPath: /var/data
+      sizeGB: 1
