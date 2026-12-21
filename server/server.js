@@ -170,10 +170,15 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   if(M==="PUT"||M==="PATCH"){const b=await body(req);const nw=M==="PATCH"?{...(col(c)[id]||{}),...b}:b;const [code,d]=put(W,c,id,nw,req.headers["x-app"]);return code===200?send(res,200,d):E(res,code,d)}
   if(M==="DELETE"){const [code,d]=put(W,c,id,null,req.headers["x-app"]);return code===200?send(res,200,{ok:true}):E(res,code,d)}}
 
+ /* --- public cover images of portal programmes and announcements --- */
+ m=p.match(/^\/api\/m\/img\/([\w-]{4,40})$/);
+ if(m&&M==="GET"){let o;try{o=JSON.parse(fs.readFileSync(fileP("pi/"+m[1]),"utf8"))}catch(e){return E(res,404,"none")}
+  const mime=/^image\/(jpeg|png|webp|gif)$/.test(o.mime)?o.mime:"image/jpeg",buf=Buffer.from(o.b64||"","base64");
+  res.writeHead(200,{"Content-Type":mime,"Content-Length":buf.length,"Cache-Control":"public, max-age=31536000, immutable","Access-Control-Allow-Origin":"*","X-Content-Type-Options":"nosniff"});return res.end(buf)}
  /* --- files (attachments, photos) --- */
  m=p.match(/^\/api\/f\/(.+)$/);
  if(m){const key=decodeURIComponent(m[1]),w=staff(req,u),mb=!w&&member(req,u);
-  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(/^(rf|ph)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
+  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(/^(rf|ph|pi)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
   if(!w)return E(res,401,"auth");if(!allowed())return E(res,403,"forbidden");
   if(M==="GET"){try{return send(res,200,JSON.parse(fs.readFileSync(fileP(key),"utf8")))}catch(e){return E(res,404,"none")}}
   if(M==="PUT"){const b=await body(req);if(typeof b.b64!=="string")return E(res,400,"b64");fs.writeFileSync(fileP(key),JSON.stringify({name:String(b.name||"file").slice(0,160),mime:String(b.mime||""),b64:b.b64}));return send(res,200,{ok:true})}}
