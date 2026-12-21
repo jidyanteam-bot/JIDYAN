@@ -38,8 +38,25 @@ function above(a,b){let x=P(P(b)?.m),g=0;while(x&&g++<80){if(x.id===a)return tru
 const hasReports=pid=>(org().people||[]).some(p=>p.m===pid);
 const PDEF={verify:"dir",enroll:"rg",cert:"ci",research:"pm"};
 function handler(k){const pt=col("jportal").pt||{},id=(pt.cfg||{})[k]||PDEF[k];if(P(id))return id;return (org().people||[]).find(isTop)?.id||""}
+/* organisational structure: positions (org.pos) inside units (org.units: top / office / dept) */
+const posById=id=>(org().pos||[]).find(q=>q.id===id),unitById=id=>(org().units||[]).find(x=>x.id===id),officeOf=x=>x?(x.k==="dept"?unitById(x.up):x):null;
+const lvlP=pid=>{const p=P(pid);if(!p)return "";const q=p.pos&&posById(p.pos);return q?q.lvl:(isTop(p)?"gm":"")};
+const isMgmt=pid=>isAdminP(pid)||["gm","ed","head","mgr"].includes(lvlP(pid));
+const unitP=pid=>{const p=P(pid),q=p&&p.pos&&posById(p.pos);return q?q.unit:""};
+const canRecruitP=pid=>{if(isAdminP(pid))return true;const q=posById(P(pid)?.pos||"");if(!q)return false;const x=unitById(q.unit);return x?.key==="rec"||(q.lvl==="head"&&officeOf(x)?.fam==="hr")};
+function posBossS(o,id){const L=o.pos||[];let x=L.find(q=>q.id===id),g=0;while(x&&x.up&&g++<20){x=L.find(q=>q.id===x.up);if(!x)break;const h=(o.people||[]).find(p=>p.pos===x.id);if(h)return h.id}return (o.people||[]).find(isTop)?.id||""}
+const posFree=(o,q)=>Math.max(0,(+q.seats||1)-(o.people||[]).filter(p=>p.pos===q.id).length);
+/* needs between departments: requester -> executive director -> general manager -> target unit */
+function needOk(pid,old,nw){if(nw===null)return false;const L=lvlP(pid);
+ if(!old){if(nw.from!==pid||!["ed","gm"].includes(nw.st)||(L==="ed"&&nw.st!=="gm"))return false;return nw.k==="seats"?canRecruitP(pid):isMgmt(pid)}
+ if(["from","k","to","at"].some(k=>JSON.stringify(old[k])!==JSON.stringify(nw[k])))return false;
+ const part=old.from===pid||isMgmt(pid);if(nw.st===old.st)return part;
+ if(nw.st==="cancel")return old.from===pid&&["ed","gm"].includes(old.st);
+ if(old.st==="ed")return L==="ed"&&["gm","rej"].includes(nw.st);
+ if(["open","prog"].includes(old.st)&&["prog","done"].includes(nw.st)){const pu=unitP(pid),tu=unitById(nw.to);return L==="ed"||pu===nw.to||(!!tu&&tu.up===pu)}
+ return false}
 function ptAllowed(pid){if(isAdminP(pid)||hasReports(pid))return true;
- for(const k of ["verify","enroll","cert","research"]){const h=handler(k);if(h===pid||above(pid,h))return true}
+ for(const k of ["verify","enroll","cert","research","ilm","news"]){const h=handler(k);if(h===pid||above(pid,h))return true}
  const pt=col("jportal").pt||{};return Object.values(pt.reqs||{}).some(r=>r.rv===pid)}
 const canCert=pid=>isAdminP(pid)||["issue","approve"].includes(P(pid)?.cert);
 
@@ -65,6 +82,7 @@ function canRead(w,c,id,d){if(!w||w.kind!=="staff")return false;const pid=w.pid;
   case "jportal":return ptAllowed(pid);
   case "jstaff":return id===pid;
   case "jsreq":return !d||d.from===pid||above(pid,d.from);
+  case "jneed":return !d||d.from===pid||isMgmt(pid);
   case "jjoin":return false;
   default:return false}}
 function readable(w,c,id,d){return canRead(w,c,id,d)}
@@ -74,12 +92,13 @@ function canWrite(w,c,id,old,nw){const pid=w.pid;if(w.adm)return c!=="jjoin";
   case "jcerts":return canCert(pid);
   case "jportal":return ptAllowed(pid);
   case "jstaff":return id===pid;
+  case "jneed":return needOk(pid,old,nw);
   case "jsreq":if(nw===null)return false;if(old&&old.from!==pid)return false;if(nw.from!==pid)return false;if(old&&old.st!=="new")return false;return ["new","cancel"].includes(nw.st);
   default:return false}}
 function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
  if(nw!==null&&(typeof nw!=="object"||Array.isArray(nw)))return [400,"bad doc"];
  if(!canWrite(w,c,id,old,nw))return [403,"forbidden"];
- if(c==="org"&&nw){nw={...nw};const o=old||{};if(!w.adm){["people","name","about","name_en","about_en"].forEach(k=>{if(k in o)nw[k]=o[k];else delete nw[k]})}
+ if(c==="org"&&nw){nw={...nw};const o=old||{};if(!w.adm){["people","name","about","name_en","about_en","units","pos","jobs"].forEach(k=>{if(k in o)nw[k]=o[k];else delete nw[k]})}
   nw.people=(nw.people||[]).map(p=>{const q={...p};delete q.pw;delete q.pinh;const usr=Object.values(DB.users).find(x=>x.pid===q.id);if(usr){q.no=usr.no;q.u=usr.u}else{delete q.u}return q})}
  if(nw===null)delete C[id];else C[id]={...nw,id:nw.id||id};
  const by=P(w.pid)?.n||w.u?.u||"";
@@ -89,7 +108,7 @@ function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
  emit({t:"doc",c,id,d},cw=>cw.kind==="staff"&&readable(cw,c,id,d||old));
  if(c==="org"||c==="jportal")emit({t:"acl"},cw=>cw.kind==="staff");
  return [200,d]}
-function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jsreq")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
+function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jsreq"||c==="jneed")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
 
 /* ---------- routes ---------- */
 async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M=req.method;
@@ -123,11 +142,17 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   const tok=rid(24);DB.sessions[tok]={uid:usr.id,exp:now()+SES_TTL,app:b.app||""};usr.lastIn=now();
   for(const [t,s] of Object.entries(DB.sessions))if(s.exp<now())delete DB.sessions[t];
   audit(P(usr.pid)?.n||usr.u,"login","","",usr.u+" ("+(b.app||"?")+")",b.app);persist();return send(res,200,{tok,me:pub(usr)})}
+ if(p==="/api/jobs"&&M==="GET"&&(org().pos||[]).length){const o=org(),U=id=>(o.units||[]).find(x=>x.id===id),L=(o.pos||[]).filter(q=>q.lvl!=="gm"&&posFree(o,q)>0).map(q=>{const d=U(q.unit),f=d&&(d.k==="dept"?U(d.up):d);return {id:q.id,t:q.t,te:q.te||"",dp:d?.n||"",dpe:d?.ne||"",off:f?.n||"",offe:f?.ne||"",fam:f?.fam||"top",lvl:q.lvl,free:posFree(o,q)}});
+  return send(res,200,{jobs:L,depts:(o.units||[]).map(x=>x.n),st:true})}
+ if(p==="/api/jobs"&&M==="GET"){const o=org(),linked=new Set(Object.values(DB.users).filter(x=>x.st!=="rejected"&&x.pid).map(x=>x.pid)),L=[],seen=new Set();
+  const add=(t,te,dp)=>{t=String(t||"").trim().slice(0,120);dp=String(dp||"").trim().slice(0,120);const k=t+"|"+dp;if(!t||seen.has(k))return;seen.add(k);L.push({t,te:String(te||"").trim().slice(0,120),dp})};
+  (Array.isArray(o.jobs)?o.jobs:[]).forEach(j=>add(j&&j.t,j&&j.te,j&&j.dp));(o.people||[]).filter(x=>!x.u&&!linked.has(x.id)&&!isTop(x)).forEach(x=>add(x.t,x.te,x.dp));
+  return send(res,200,{jobs:L.slice(0,300),depts:[...new Set([...(o.people||[]).map(x=>x.dp),...L.map(j=>j.dp)].filter(Boolean))].slice(0,100)})}
  if(p==="/api/join"&&M==="POST"){const b=await body(req),un=norm(b.u);
   if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});if(String(b.pw||"").length<6)return E(res,400,"short password",{code:"pw"});
   if(Object.values(DB.users).some(x=>x.u===un))return E(res,409,"username taken",{code:"taken"});
   const n=String(b.n||"").trim();if(n.split(/\s+/).length<2)return E(res,400,"name",{code:"n"});
-  const uid="u"+rid(6),j={id:uid,n,ne:String(b.ne||"").trim(),t:String(b.t||"").trim(),dp:String(b.dp||"").trim(),ph:String(b.ph||"").trim(),em:String(b.em||"").trim(),note:String(b.note||"").slice(0,1000),photo:typeof b.photo==="string"&&b.photo.startsWith("data:image/")&&b.photo.length<400000?b.photo:"",at:now(),u:un,st:"new"};
+  const uid="u"+rid(6),j={id:uid,n,ne:String(b.ne||"").trim(),t:String(b.t||"").trim(),te:String(b.te||"").trim().slice(0,120),pos:typeof b.pos==="string"?b.pos.slice(0,40):"",dp:String(b.dp||"").trim(),ph:String(b.ph||"").trim(),em:String(b.em||"").trim(),note:String(b.note||"").slice(0,1000),photo:typeof b.photo==="string"&&b.photo.startsWith("data:image/")&&b.photo.length<400000?b.photo:"",at:now(),u:un,st:"new"};
   DB.users[uid]={id:uid,u:un,pw:hashPw(b.pw),pid:"",no:"",st:"pending",created:now()};col("jjoin")[uid]=j;
   audit(n,"join","jjoin",uid,un+" · "+j.t,"staff");persist();
   emit({t:"doc",c:"jjoin",id:uid,d:j},w=>w.kind==="staff"&&w.adm);return send(res,200,{ok:true})}
@@ -143,9 +168,13 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
  if(m&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!w.adm)return E(res,403,"forbidden");const usr=DB.users[m[1]];if(!usr)return E(res,404,"no user");const b=await body(req),by=P(w.pid)?.n||"";
   if(m[2]==="approve"){if(usr.st!=="pending")return E(res,409,"not pending");const j=col("jjoin")[usr.id]||{};const o=org();const ps=b.person||{};
    let pid=ps.id&&P(ps.id)&&!Object.values(DB.users).some(x=>x.pid===ps.id)?ps.id:"p"+rid(5);
+   {const qid=String(ps.pos||j.pos||""),q=qid&&(o.pos||[]).find(x=>x.id===qid&&x.lvl!=="gm");if(q&&P(pid)?.pos!==q.id&&posFree(o,q)<1)return E(res,409,"no free seat",{code:"seat"})}
    usr.no=usr.no||nextNo("JDE");usr.pid=pid;usr.st="active";
    const old=P(pid)||{r:[],k:[]};const person={...old,id:pid,n:String(ps.n||j.n||old.n||"").trim(),ne:String(ps.ne??j.ne??old.ne??"").trim(),t:String(ps.t||j.t||old.t||"").trim(),te:String(ps.te??old.te??""),dp:String(ps.dp||j.dp||old.dp||"").trim(),m:ps.m&&P(ps.m)?ps.m:(old.m||(o.people.find(isTop)?.id||"")),role:ps.role==="admin"?"admin":"",cert:["issue","approve"].includes(ps.cert)?ps.cert:"",no:usr.no,u:usr.u,r:old.r||[],k:old.k||[]};
+   const qid=String(ps.pos||j.pos||""),q=qid&&(o.pos||[]).find(x=>x.id===qid&&x.lvl!=="gm");
+   if(q){const d=(o.units||[]).find(x=>x.id===q.unit);person.pos=q.id;person.t=q.t;person.te=q.te||"";if(d)person.dp=d.n}
    o.people=old.id?o.people.map(x=>x.id===pid?person:x):[...o.people,person];col("org").jedian=o;
+   if((o.pos||[]).length)o.people.forEach(x=>{const xq=x.pos&&o.pos.find(y=>y.id===x.pos);if(xq&&xq.lvl!=="gm")x.m=posBossS(o,xq.id)});
    const sp=col("jstaff")[pid]||{id:pid,p:{}};sp.p={n4:j.n,ne:j.ne,ph:j.ph,em:j.em,...sp.p};if(j.photo&&!sp.photo)sp.photo=j.photo;sp.at=now();col("jstaff")[pid]=sp;
    j.st="approved";j.by=by;j.dec=now();j.no=usr.no;j.pid=pid;
    audit(by,"approve","jjoin",usr.id,usr.u+" → "+usr.no+" · "+person.n,w.app);persist();
@@ -170,17 +199,22 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   if(M==="PUT"||M==="PATCH"){const b=await body(req);const nw=M==="PATCH"?{...(col(c)[id]||{}),...b}:b;const [code,d]=put(W,c,id,nw,req.headers["x-app"]);return code===200?send(res,200,d):E(res,code,d)}
   if(M==="DELETE"){const [code,d]=put(W,c,id,null,req.headers["x-app"]);return code===200?send(res,200,{ok:true}):E(res,code,d)}}
 
+ /* --- public cover images of portal programmes and announcements --- */
+ m=p.match(/^\/api\/m\/img\/([\w-]{4,40})$/);
+ if(m&&M==="GET"){let o;try{o=JSON.parse(fs.readFileSync(fileP("pi/"+m[1]),"utf8"))}catch(e){return E(res,404,"none")}
+  const mime=/^image\/(jpeg|png|webp|gif)$/.test(o.mime)?o.mime:"image/jpeg",buf=Buffer.from(o.b64||"","base64");
+  res.writeHead(200,{"Content-Type":mime,"Content-Length":buf.length,"Cache-Control":"public, max-age=31536000, immutable","Access-Control-Allow-Origin":"*","X-Content-Type-Options":"nosniff"});return res.end(buf)}
  /* --- files (attachments, photos) --- */
  m=p.match(/^\/api\/f\/(.+)$/);
  if(m){const key=decodeURIComponent(m[1]),w=staff(req,u),mb=!w&&member(req,u);
-  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(/^(rf|ph)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
+  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(/^(rf|ph|pi)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
   if(!w)return E(res,401,"auth");if(!allowed())return E(res,403,"forbidden");
   if(M==="GET"){try{return send(res,200,JSON.parse(fs.readFileSync(fileP(key),"utf8")))}catch(e){return E(res,404,"none")}}
   if(M==="PUT"){const b=await body(req);if(typeof b.b64!=="string")return E(res,400,"b64");fs.writeFileSync(fileP(key),JSON.stringify({name:String(b.name||"file").slice(0,160),mime:String(b.mime||""),b64:b.b64}));return send(res,200,{ok:true})}}
 
  /* --- portal members --- */
  if(p==="/api/m/register"&&M==="POST"){const b=await body(req),un=norm(b.user),id=String(b.id||"");
-  if(!/^(TR|RS)-\d\d-[0-9A-Z]{6}$/.test(id))return E(res,400,"bad id");if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});
+  if(!/^(TR|RS|ST)-\d\d-[0-9A-Z]{6}$/.test(id))return E(res,400,"bad id");if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});
   if(DB.members[id])return E(res,409,"exists",{code:"exists"});if(Object.values(DB.members).some(x=>x.user===un))return E(res,409,"username taken",{code:"taken"});
   const tok=rid(24);DB.members[id]={id,user:un,th:crypto.createHash("sha256").update(tok).digest("hex"),created:now()};audit("@"+un,"m_register","members",id,un,"portal");persist();return send(res,200,{tok})}
  if(p==="/api/m/user"&&M==="GET"){const un=norm(u.searchParams.get("u"));return send(res,200,{free:UNRE.test(un)&&!Object.values(DB.members).some(x=>x.user===un)})}
@@ -190,6 +224,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   audit("@"+mb.user,"m_send","pkgs",id,(b.items||[]).map(i=>i.k).join(",")||"profile","portal");persist();
   emit({t:"pkg",id},w=>w.kind==="staff"&&ptAllowed(w.pid));return send(res,200,{ok:true,id})}
  if(p==="/api/m/catalog"&&M==="GET"){return DB.catalog?send(res,200,DB.catalog):E(res,404,"none")}
+ if(p==="/api/m/live"&&M==="GET"){if([...CLIENTS].filter(c=>c.who.kind==="pub").length>=2000)return E(res,503,"busy");return sse(req,res,{kind:"pub"})}
  if(p==="/api/m/events"&&M==="GET"){const mb=member(req,u);if(!mb)return E(res,401,"auth");return sse(req,res,{kind:"member",id:mb.id})}
  /* staff side of the portal queue */
  if(p==="/api/pkgs"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");return send(res,200,Object.values(DB.pkgs).filter(k=>!k.done).map(({body,...k})=>k))}
@@ -199,7 +234,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   k.done=now();k.by=w.u.id;const body_=k.body;delete k.body;audit(P(w.pid)?.n,"import","pkgs",k.id,"@"+k.user,w.app);persist();
   for(const [id,x] of Object.entries(DB.pkgs))if(x.done&&now()-x.done>30*864e5)delete DB.pkgs[id];return send(res,200,{ok:true})}
  if(p==="/api/catalog"&&M==="PUT"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");const b=await body(req);
-  if(b.kind!=="jidyan.catalog")return E(res,400,"bad catalog");DB.catalog=b;persist();emit({t:"cat",at:b.at},cw=>cw.kind==="member");return send(res,200,{ok:true})}
+  if(b.kind!=="jidyan.catalog")return E(res,400,"bad catalog");DB.catalog=b;persist();emit({t:"cat",at:b.at},cw=>cw.kind==="member"||cw.kind==="pub");return send(res,200,{ok:true})}
  return E(res,404,"not found")}
 const LIM={};
 

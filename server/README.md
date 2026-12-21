@@ -19,9 +19,9 @@ PORT=9000 DATA_DIR=/srv/jidyan node server.js
 
 بعد ذلك ضع في التطبيقات العنوان `http://<IP-الجهاز>:8080`. التطبيقات تقبل `http` لتسهيل التجربة، لكن استخدم `https` في التشغيل الفعلي.
 
-## النشر على Render (الأسهل، بدون إدارة سيرفر)
+## النشر على Render كخدمة Docker (الأسهل، بدون إدارة سيرفر)
 
-الملف `render.yaml` في جذر المستودع يجهّز كل شيء تلقائياً.
+الملف `render.yaml` في جذر المستودع يجهّز كل شيء تلقائياً: خدمة **Web Service** من نوع **Docker**، تُبنى من `server/Dockerfile`.
 
 1. ادمج طلب الدمج في الفرع `main`.
 2. من حساب Render افتح: **New ← Blueprint**، واربط حساب GitHub، ثم اختر المستودع `JIDYAN`، ثم **Apply**. أو استخدم الزر:
@@ -38,6 +38,24 @@ PORT=9000 DATA_DIR=/srv/jidyan node server.js
 
 كل دفع (push) إلى `main` يعيد النشر تلقائياً، والبيانات تبقى على القرص. للنسخ الاحتياطي: **Disks ← Snapshots** في لوحة Render، وهي يومية تلقائياً.
 
+**بدون Blueprint (يدوياً):** إن أردت إنشاء الخدمة بنفسك من **New ← Web Service**، اختر المستودع ثم اضبط:
+
+| الإعداد | القيمة |
+|---|---|
+| Language | `Docker` |
+| Root Directory | `server` |
+| Dockerfile Path | `./Dockerfile` |
+| Health Check Path | `/api/health` |
+| Environment | `DATA_DIR=/var/data` |
+| Disk | Mount path `/var/data`، الحجم 1GB |
+
+## تشغيل الصورة بـ Docker مباشرة
+
+```bash
+docker build -t jidyan-server ./server
+docker run -d --name jidyan --restart unless-stopped -p 8080:8080 -v jidyan-data:/var/data jidyan-server
+```
+
 ## التشغيل الفعلي على VPS مع نطاق وHTTPS (موصى به)
 
 1. وجّه سجل DNS من نوع A لنطاقك (مثل `app.jidyan.org`) إلى عنوان السيرفر.
@@ -45,13 +63,13 @@ PORT=9000 DATA_DIR=/srv/jidyan node server.js
 3. شغّل الأوامر التالية:
 
 ```bash
-mkdir -p data && sudo chown 1000:1000 data     # الحاوية تعمل بمستخدم غير root
+mkdir -p data
 docker compose up -d --build
 ```
 
 يُصدر Caddy شهادة HTTPS تلقائياً. العنوان الذي يُكتب في التطبيقات يكون `https://app.jidyan.org`.
 
-بدون Docker: شغّل `node server.js` عبر systemd أو pm2، وضع أمامه أي reverse proxy يدعم HTTPS. أوقف التخزين المؤقت (buffering) لمسار `/api/events` ومسار `/api/m/events`.
+بدون Docker: شغّل `node server.js` عبر systemd أو pm2، وضع أمامه أي reverse proxy يدعم HTTPS. أوقف التخزين المؤقت (buffering) لمسار `/api/events` ومساري `/api/m/events` و`/api/m/live`.
 
 ## أول تشغيل
 
@@ -78,6 +96,8 @@ docker compose up -d --build
   - الموظف يرى طلباته ومهامه ومهام من تحته فقط؛
   - طلبات الانضمام والحسابات وسجل التدقيق للأدمن وحده؛
   - تطبيق الإدارة يرفض دخول غير المديرين.
+  - الهيكل التنظيمي (الوحدات والوظائف والمقاعد) لا يعدّله إلا الأدمن، ولا يُقبل موظف على وظيفة بلا مقعد شاغر؛
+  - الاحتياجات بين الأقسام (`jneed`): يرفعها المديرون فقط (وطلب المقاعد لمسؤول التوظيف)، ولا ينقلها من مرحلة لأخرى إلا صاحب الدور (المدير التنفيذي ثم المدير العام ثم القسم المختص)، والموظف العادي لا يرى إلا ما رفعه.
 - كل عملية تُسجّل في **سجل التدقيق** (آخر 5000 عملية): من قام بها، ومن أي تطبيق، ومتى.
 
 ## النسخ الاحتياطي
