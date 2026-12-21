@@ -1,0 +1,9 @@
+rules_version = '2';
+// The bucket is used only by the JIDYAN server (admin access). No direct access from apps.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
