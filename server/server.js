@@ -39,7 +39,7 @@ const hasReports=pid=>(org().people||[]).some(p=>p.m===pid);
 const PDEF={verify:"dir",enroll:"rg",cert:"ci",research:"pm"};
 function handler(k){const pt=col("jportal").pt||{},id=(pt.cfg||{})[k]||PDEF[k];if(P(id))return id;return (org().people||[]).find(isTop)?.id||""}
 function ptAllowed(pid){if(isAdminP(pid)||hasReports(pid))return true;
- for(const k of ["verify","enroll","cert","research","ilm"]){const h=handler(k);if(h===pid||above(pid,h))return true}
+ for(const k of ["verify","enroll","cert","research","ilm","news"]){const h=handler(k);if(h===pid||above(pid,h))return true}
  const pt=col("jportal").pt||{};return Object.values(pt.reqs||{}).some(r=>r.rv===pid)}
 const canCert=pid=>isAdminP(pid)||["issue","approve"].includes(P(pid)?.cert);
 
@@ -190,6 +190,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   audit("@"+mb.user,"m_send","pkgs",id,(b.items||[]).map(i=>i.k).join(",")||"profile","portal");persist();
   emit({t:"pkg",id},w=>w.kind==="staff"&&ptAllowed(w.pid));return send(res,200,{ok:true,id})}
  if(p==="/api/m/catalog"&&M==="GET"){return DB.catalog?send(res,200,DB.catalog):E(res,404,"none")}
+ if(p==="/api/m/live"&&M==="GET"){if([...CLIENTS].filter(c=>c.who.kind==="pub").length>=2000)return E(res,503,"busy");return sse(req,res,{kind:"pub"})}
  if(p==="/api/m/events"&&M==="GET"){const mb=member(req,u);if(!mb)return E(res,401,"auth");return sse(req,res,{kind:"member",id:mb.id})}
  /* staff side of the portal queue */
  if(p==="/api/pkgs"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");return send(res,200,Object.values(DB.pkgs).filter(k=>!k.done).map(({body,...k})=>k))}
@@ -199,7 +200,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   k.done=now();k.by=w.u.id;const body_=k.body;delete k.body;audit(P(w.pid)?.n,"import","pkgs",k.id,"@"+k.user,w.app);persist();
   for(const [id,x] of Object.entries(DB.pkgs))if(x.done&&now()-x.done>30*864e5)delete DB.pkgs[id];return send(res,200,{ok:true})}
  if(p==="/api/catalog"&&M==="PUT"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");const b=await body(req);
-  if(b.kind!=="jidyan.catalog")return E(res,400,"bad catalog");DB.catalog=b;persist();emit({t:"cat",at:b.at},cw=>cw.kind==="member");return send(res,200,{ok:true})}
+  if(b.kind!=="jidyan.catalog")return E(res,400,"bad catalog");DB.catalog=b;persist();emit({t:"cat",at:b.at},cw=>cw.kind==="member"||cw.kind==="pub");return send(res,200,{ok:true})}
  return E(res,404,"not found")}
 const LIM={};
 

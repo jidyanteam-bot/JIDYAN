@@ -69,7 +69,7 @@ docker compose up -d --build
 
 يُصدر Caddy شهادة HTTPS تلقائياً. العنوان الذي يُكتب في التطبيقات يكون `https://app.jidyan.org`.
 
-بدون Docker: شغّل `node server.js` عبر systemd أو pm2، وضع أمامه أي reverse proxy يدعم HTTPS. أوقف التخزين المؤقت (buffering) لمسار `/api/events` ومسار `/api/m/events`.
+بدون Docker: شغّل `node server.js` عبر systemd أو pm2، وضع أمامه أي reverse proxy يدعم HTTPS. أوقف التخزين المؤقت (buffering) لمسار `/api/events` ومساري `/api/m/events` و`/api/m/live`.
 
 ## أول تشغيل
 
