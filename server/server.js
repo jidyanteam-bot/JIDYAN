@@ -39,7 +39,7 @@ const hasReports=pid=>(org().people||[]).some(p=>p.m===pid);
 const PDEF={verify:"dir",enroll:"rg",cert:"ci",research:"pm"};
 function handler(k){const pt=col("jportal").pt||{},id=(pt.cfg||{})[k]||PDEF[k];if(P(id))return id;return (org().people||[]).find(isTop)?.id||""}
 function ptAllowed(pid){if(isAdminP(pid)||hasReports(pid))return true;
- for(const k of ["verify","enroll","cert","research"]){const h=handler(k);if(h===pid||above(pid,h))return true}
+ for(const k of ["verify","enroll","cert","research","ilm"]){const h=handler(k);if(h===pid||above(pid,h))return true}
  const pt=col("jportal").pt||{};return Object.values(pt.reqs||{}).some(r=>r.rv===pid)}
 const canCert=pid=>isAdminP(pid)||["issue","approve"].includes(P(pid)?.cert);
 
@@ -180,7 +180,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
 
  /* --- portal members --- */
  if(p==="/api/m/register"&&M==="POST"){const b=await body(req),un=norm(b.user),id=String(b.id||"");
-  if(!/^(TR|RS)-\d\d-[0-9A-Z]{6}$/.test(id))return E(res,400,"bad id");if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});
+  if(!/^(TR|RS|ST)-\d\d-[0-9A-Z]{6}$/.test(id))return E(res,400,"bad id");if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});
   if(DB.members[id])return E(res,409,"exists",{code:"exists"});if(Object.values(DB.members).some(x=>x.user===un))return E(res,409,"username taken",{code:"taken"});
   const tok=rid(24);DB.members[id]={id,user:un,th:crypto.createHash("sha256").update(tok).digest("hex"),created:now()};audit("@"+un,"m_register","members",id,un,"portal");persist();return send(res,200,{tok})}
  if(p==="/api/m/user"&&M==="GET"){const un=norm(u.searchParams.get("u"));return send(res,200,{free:UNRE.test(un)&&!Object.values(DB.members).some(x=>x.user===un)})}
