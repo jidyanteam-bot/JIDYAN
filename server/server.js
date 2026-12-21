@@ -123,11 +123,15 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   const tok=rid(24);DB.sessions[tok]={uid:usr.id,exp:now()+SES_TTL,app:b.app||""};usr.lastIn=now();
   for(const [t,s] of Object.entries(DB.sessions))if(s.exp<now())delete DB.sessions[t];
   audit(P(usr.pid)?.n||usr.u,"login","","",usr.u+" ("+(b.app||"?")+")",b.app);persist();return send(res,200,{tok,me:pub(usr)})}
+ if(p==="/api/jobs"&&M==="GET"){const o=org(),linked=new Set(Object.values(DB.users).filter(x=>x.st!=="rejected"&&x.pid).map(x=>x.pid)),L=[],seen=new Set();
+  const add=(t,te,dp)=>{t=String(t||"").trim().slice(0,120);dp=String(dp||"").trim().slice(0,120);const k=t+"|"+dp;if(!t||seen.has(k))return;seen.add(k);L.push({t,te:String(te||"").trim().slice(0,120),dp})};
+  (Array.isArray(o.jobs)?o.jobs:[]).forEach(j=>add(j&&j.t,j&&j.te,j&&j.dp));(o.people||[]).filter(x=>!x.u&&!linked.has(x.id)&&!isTop(x)).forEach(x=>add(x.t,x.te,x.dp));
+  return send(res,200,{jobs:L.slice(0,300),depts:[...new Set([...(o.people||[]).map(x=>x.dp),...L.map(j=>j.dp)].filter(Boolean))].slice(0,100)})}
  if(p==="/api/join"&&M==="POST"){const b=await body(req),un=norm(b.u);
   if(!UNRE.test(un))return E(res,400,"bad username",{code:"user"});if(String(b.pw||"").length<6)return E(res,400,"short password",{code:"pw"});
   if(Object.values(DB.users).some(x=>x.u===un))return E(res,409,"username taken",{code:"taken"});
   const n=String(b.n||"").trim();if(n.split(/\s+/).length<2)return E(res,400,"name",{code:"n"});
-  const uid="u"+rid(6),j={id:uid,n,ne:String(b.ne||"").trim(),t:String(b.t||"").trim(),dp:String(b.dp||"").trim(),ph:String(b.ph||"").trim(),em:String(b.em||"").trim(),note:String(b.note||"").slice(0,1000),photo:typeof b.photo==="string"&&b.photo.startsWith("data:image/")&&b.photo.length<400000?b.photo:"",at:now(),u:un,st:"new"};
+  const uid="u"+rid(6),j={id:uid,n,ne:String(b.ne||"").trim(),t:String(b.t||"").trim(),te:String(b.te||"").trim().slice(0,120),dp:String(b.dp||"").trim(),ph:String(b.ph||"").trim(),em:String(b.em||"").trim(),note:String(b.note||"").slice(0,1000),photo:typeof b.photo==="string"&&b.photo.startsWith("data:image/")&&b.photo.length<400000?b.photo:"",at:now(),u:un,st:"new"};
   DB.users[uid]={id:uid,u:un,pw:hashPw(b.pw),pid:"",no:"",st:"pending",created:now()};col("jjoin")[uid]=j;
   audit(n,"join","jjoin",uid,un+" · "+j.t,"staff");persist();
   emit({t:"doc",c:"jjoin",id:uid,d:j},w=>w.kind==="staff"&&w.adm);return send(res,200,{ok:true})}
