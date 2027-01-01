@@ -87,8 +87,15 @@ function canRead(w,c,id,d){if(!w||w.kind!=="staff")return false;const pid=w.pid;
   case "jstaff":return id===pid;
   case "jsreq":return !d||d.from===pid||above(pid,d.from);
   case "jneed":return !d||d.from===pid||isMgmt(pid);
+  case "jlsub":return !d||d.from===pid||above(pid,d.from)||ptAllowed(pid);
   case "jjoin":return false;
   default:return false}}
+/* trainers' lectures and courses: the author submits or withdraws; a portal manager other than the author decides */
+function lsubOk(pid,old,nw){if(nw===null)return !!old&&old.from===pid&&["new","revise"].includes(old.st);
+ if(nw.from===pid&&(!old||(old.from===pid&&["new","revise"].includes(old.st))))return nw.st==="new"&&!nw.dec;
+ return !!old&&old.st==="new"&&old.from!==pid&&nw.from===old.from&&ptAllowed(pid)&&["ok","revise","rejected"].includes(nw.st)}
+/* a library file already published in the portal catalogue */
+function libUsed(id){const pt=col("jportal").pt||{};return (pt.lib||[]).some(x=>x&&x.src&&x.src.id===id)}
 function readable(w,c,id,d){return canRead(w,c,id,d)}
 function canWrite(w,c,id,old,nw){const pid=w.pid;if(w.adm)return c!=="jjoin";
  switch(c){case "org":return true; /* non-admins cannot change people or identity — enforced in put() */
@@ -97,6 +104,7 @@ function canWrite(w,c,id,old,nw){const pid=w.pid;if(w.adm)return c!=="jjoin";
   case "jportal":return ptAllowed(pid);
   case "jstaff":return id===pid;
   case "jneed":return needOk(pid,old,nw);
+  case "jlsub":return lsubOk(pid,old,nw);
   case "jsreq":if(nw===null)return false;if(old&&old.from!==pid)return false;if(nw.from!==pid)return false;if(old&&old.st!=="new")return false;return ["new","cancel"].includes(nw.st);
   default:return false}}
 function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
@@ -112,7 +120,7 @@ function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
  emit({t:"doc",c,id,d},cw=>cw.kind==="staff"&&readable(cw,c,id,d||old));
  if(c==="org"||c==="jportal")emit({t:"acl"},cw=>cw.kind==="staff");
  return [200,d]}
-function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jsreq"||c==="jneed")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
+function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jlsub")return ((d.item||d.course||{}).t||"")+" · "+(d.st||"");if(c==="jsreq"||c==="jneed")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
 
 /* ---------- routes ---------- */
 async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M=req.method;
@@ -209,7 +217,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   const mime=/^image\/(jpeg|png|webp|gif)$/.test(o.mime)?o.mime:"image/jpeg",buf=Buffer.from(o.b64||"","base64");
   res.writeHead(200,{"Content-Type":mime,"Content-Length":buf.length,"Cache-Control":"public, max-age=31536000, immutable","Access-Control-Allow-Origin":"*","X-Content-Type-Options":"nosniff"});return res.end(buf)}
  /* --- library: large files uploaded by portal staff, read by members and staff (?tok= works for <video>/<a>) --- */
- if(p==="/api/lib"&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");
+ if(p==="/api/lib"&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");
   const len=+req.headers["content-length"]||0;if(len>LIB_MAX)return E(res,413,"too large",{max:LIB_MAX});
   let name="file";try{name=decodeURIComponent(String(req.headers["x-name"]||"file"))}catch(e){}name=name.replace(/[\u0000-\u001f\\/]/g,"_").slice(0,160)||"file";
   const mime=String(req.headers["content-type"]||"application/octet-stream").split(";")[0].trim().slice(0,100),id=rid(12),tmp=path.join(LIB,id+".part");
@@ -218,7 +226,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
    req.on("data",c=>{n+=c.length;if(n>LIB_MAX){req.unpipe(out);req.resume();fail(413,"too large")}});
    req.on("aborted",()=>fail(400,"aborted"));out.on("error",()=>fail(500,"disk"));
    out.on("finish",()=>{if(bad)return;if(!n){fs.rm(tmp,{force:true},()=>{});bad=true;E(res,400,"empty");return done()}
-    fs.renameSync(tmp,path.join(LIB,id));const meta={id,n:name,m:mime,s:n,at:now(),by:w.u.id};fs.writeFileSync(path.join(LIB,id+".json"),JSON.stringify(meta));
+    fs.renameSync(tmp,path.join(LIB,id));const meta={id,n:name,m:mime,s:n,at:now(),by:w.u.id,pid:w.pid};fs.writeFileSync(path.join(LIB,id+".json"),JSON.stringify(meta));
     audit(w.u.u,"lib+","lib",id,name+" "+n,req.headers["x-app"]);persist();send(res,200,meta);done()});
    req.pipe(out)})}
  if(p==="/api/lib"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");
@@ -227,7 +235,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
   return send(res,200,{files:L,total:L.reduce((a,x)=>a+x.s,0),free,max:LIB_MAX})}
  m=p.match(/^\/api\/lib\/([a-f0-9]{24})$/);
  if(m){const w=staff(req,u),mb=!w&&member(req,u);if(!w&&!mb)return E(res,401,"auth");const f=path.join(LIB,m[1]);let meta;try{meta=JSON.parse(fs.readFileSync(f+".json","utf8"))}catch(e){return E(res,404,"none")}
-  if(M==="DELETE"){if(!w||!ptAllowed(w.pid))return E(res,403,"forbidden");fs.rmSync(f,{force:true});fs.rmSync(f+".json",{force:true});audit(w.u.u,"lib-","lib",m[1],meta.n,req.headers["x-app"]);persist();return send(res,200,{ok:true})}
+  if(M==="DELETE"){if(!w||!(ptAllowed(w.pid)||(meta.pid&&meta.pid===w.pid&&!libUsed(m[1]))))return E(res,403,"forbidden");fs.rmSync(f,{force:true});fs.rmSync(f+".json",{force:true});audit(w.u.u,"lib-","lib",m[1],meta.n,req.headers["x-app"]);persist();return send(res,200,{ok:true})}
   if(M!=="GET"&&M!=="HEAD")return E(res,405,"method");
   const size=meta.s,safe=/^(application\/pdf|video\/[\w.+-]+|audio\/[\w.+-]+|image\/(png|jpeg|webp|gif))$/.test(meta.m)?meta.m:"application/octet-stream";
   const H={"Content-Type":safe,"Accept-Ranges":"bytes","Access-Control-Allow-Origin":"*","Access-Control-Expose-Headers":"Content-Range, Accept-Ranges, Content-Length","Cache-Control":"private, max-age=86400","X-Content-Type-Options":"nosniff",
@@ -241,7 +249,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
  /* --- files (attachments, photos) --- */
  m=p.match(/^\/api\/f\/(.+)$/);
  if(m){const key=decodeURIComponent(m[1]),w=staff(req,u),mb=!w&&member(req,u);
-  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(/^(rf|ph|pi)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
+  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(key.startsWith("pi/")&&(M==="GET"||!fs.existsSync(fileP(key))))return true;if(/^(rf|ph|pi)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
   if(!w)return E(res,401,"auth");if(!allowed())return E(res,403,"forbidden");
   if(M==="GET"){try{return send(res,200,JSON.parse(fs.readFileSync(fileP(key),"utf8")))}catch(e){return E(res,404,"none")}}
   if(M==="PUT"){const b=await body(req);if(typeof b.b64!=="string")return E(res,400,"b64");fs.writeFileSync(fileP(key),JSON.stringify({name:String(b.name||"file").slice(0,160),mime:String(b.mime||""),b64:b.b64}));return send(res,200,{ok:true})}}
