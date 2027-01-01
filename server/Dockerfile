@@ -1,7 +1,7 @@
 # JIDYAN sync server — Docker image (works on Render "Docker" web services, any VPS, or docker compose).
 FROM node:22-alpine
 WORKDIR /app
-COPY package.json server.js ./
+COPY package.json server.js jr_grade.js jr_bank.json ./
 ENV NODE_ENV=production PORT=8080 DATA_DIR=/var/data
 # Data (db.json + uploaded files) lives here: mount a persistent disk / volume at this path.
 # Runs as root inside the container so a mounted disk (root-owned on Render) is writable.

@@ -63,6 +63,8 @@ const canCert=pid=>isAdminP(pid)||["issue","approve"].includes(P(pid)?.cert);
 /* ---------- HTTP plumbing ---------- */
 function send(res,code,obj,hdr){const b=obj===undefined?"":JSON.stringify(obj);res.writeHead(code,{"Content-Type":"application/json; charset=utf-8","Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"Authorization, Content-Type, X-App","Access-Control-Allow-Methods":"GET, POST, PUT, PATCH, DELETE, OPTIONS","Cache-Control":"no-store",...(hdr||{})});res.end(b)}
 const E=(res,code,msg,extra)=>send(res,code,{error:msg,...(extra||{})});
+/* placement-test & mastery-quiz answer keys (jr_bank.json) and grading (jr_grade.js), shared with the apps */
+let JRB=null,jrGradeB=null;try{JRB=JSON.parse(fs.readFileSync(path.join(__dirname,"jr_bank.json"),"utf8"));jrGradeB=require("./jr_grade.js")}catch(e){JRB=null}
 function body(req){return new Promise((ok,no)=>{let n=0;const ch=[];req.on("data",c=>{n+=c.length;if(n>MAX_BODY){no(Object.assign(new Error("too large"),{code:413}));req.destroy();return}ch.push(c)});req.on("end",()=>{if(!n)return ok({});try{ok(JSON.parse(Buffer.concat(ch).toString("utf8")))}catch(e){no(Object.assign(new Error("bad json"),{code:400}))}});req.on("error",no)})}
 const tokOf=(req,u)=>{const h=req.headers.authorization||"";return h.startsWith("Bearer ")?h.slice(7):(u.searchParams.get("tok")||"")};
 function staff(req,u){const t=tokOf(req,u),s=t&&DB.sessions[t];if(!s||s.exp<now())return null;const usr=DB.users[s.uid];if(!usr||usr.st!=="active")return null;s.exp=now()+SES_TTL;return {tok:t,u:usr,pid:usr.pid,adm:isAdminP(usr.pid),app:s.app}}
@@ -226,6 +228,17 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
  if(p==="/api/m/catalog"&&M==="GET"){return DB.catalog?send(res,200,DB.catalog):E(res,404,"none")}
  if(p==="/api/m/live"&&M==="GET"){if([...CLIENTS].filter(c=>c.who.kind==="pub").length>=2000)return E(res,503,"busy");return sse(req,res,{kind:"pub"})}
  if(p==="/api/m/events"&&M==="GET"){const mb=member(req,u);if(!mb)return E(res,401,"auth");return sse(req,res,{kind:"member",id:mb.id})}
+ /* placement test (once per 30 days unless reset) and stage mastery quizzes (24 h after a fail): instant grading.
+    Only scores are returned, never which answers were right. The main app re-grades the same answers when it imports them. */
+ if(p==="/api/m/jr"&&M==="POST"){const mb=member(req,u);if(!mb)return E(res,401,"auth");if(!JRB||!jrGradeB)return E(res,503,"no bank");const b=await body(req);
+  const ty=String(mb.id).slice(0,2).toLowerCase(),kind=b.kind==="plc"?"plc":"sq",s=+b.s||0,t=now();if(kind==="sq"&&!(s>=1&&s<=5))return E(res,400,"stage");
+  const j=mb.jr||(mb.jr={q:{}});j.q=j.q||{};
+  if(kind==="plc"&&j.plc&&t-j.plc<30*864e5&&!((j.reset||0)>j.plc))return E(res,429,"wait",{code:"wait",next:j.plc+30*864e5});
+  if(kind==="sq"){const x=j.q[s];if(x&&x.pass)return E(res,409,"passed",{code:"passed"});if(x&&t-x.at<864e5)return E(res,429,"wait",{code:"wait",next:x.at+864e5})}
+  const r=jrGradeB(JRB,ty,kind,s,b.ans);if(!r)return E(res,400,"bad answers");
+  if(kind==="plc")j.plc=t;else j.q[s]={at:t,pass:r.pass};audit("@"+mb.user,"m_jr","members",mb.id,kind+(s?" "+s:"")+" "+r.pct+"%","portal");persist();return send(res,200,{...r,at:t})}
+ if(p==="/api/jr/reset"&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");const b=await body(req),mb=DB.members[String(b.mid||"")];
+  if(!mb)return E(res,404,"none");const j=mb.jr||(mb.jr={q:{}});j.reset=now();audit(P(w.pid)?.n,"jr_reset","members",mb.id,"@"+mb.user,w.app);persist();return send(res,200,{ok:true})}
  /* staff side of the portal queue */
  if(p==="/api/pkgs"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");return send(res,200,Object.values(DB.pkgs).filter(k=>!k.done).map(({body,...k})=>k))}
  m=p.match(/^\/api\/pkgs\/([\w]+)\/(claim|done)$/);
