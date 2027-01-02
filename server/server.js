@@ -111,6 +111,7 @@ function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
  if(nw!==null&&(typeof nw!=="object"||Array.isArray(nw)))return [400,"bad doc"];
  if(!canWrite(w,c,id,old,nw))return [403,"forbidden"];
  if(c==="org"&&nw){nw={...nw};const o=old||{};if(!w.adm){["people","name","about","name_en","about_en","units","pos","jobs"].forEach(k=>{if(k in o)nw[k]=o[k];else delete nw[k]})}
+  if(!w.adm)nw.pf=pfGuard(w,o.pf||{},nw.pf||{},o.people||[]);
   nw.people=(nw.people||[]).map(p=>{const q={...p};delete q.pw;delete q.pinh;const usr=Object.values(DB.users).find(x=>x.pid===q.id);if(usr){q.no=usr.no;q.u=usr.u}else{delete q.u}return q})}
  if(nw===null)delete C[id];else C[id]={...nw,id:nw.id||id};
  const by=P(w.pid)?.n||w.u?.u||"";
@@ -120,6 +121,20 @@ function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
  emit({t:"doc",c,id,d},cw=>cw.kind==="staff"&&readable(cw,c,id,d||old));
  if(c==="org"||c==="jportal")emit({t:"acl"},cw=>cw.kind==="staff");
  return [200,d]}
+/* performance & governance: what a non-admin may change. Employees write their own self-appraisal,
+   acknowledgement and conflict-of-interest declaration; managers appraise people who report to them (directly or not);
+   a manager may propose targets and enter manual KPI values, but approval, management reviews, attestations,
+   the RACI matrix and snapshots stay with the administration. */
+function pfGuard(w,op,np,people){const me=w.pid,R={...op},up=id=>(people.find(p=>p.id===id)||{}).m,below=id=>{let x=up(id),g=0;while(x&&g++<80){if(x===me)return true;x=up(x)}return false},mgr=people.some(p=>p.m===me);
+ R.coi={...(op.coi||{})};if(np.coi&&np.coi[me])R.coi[me]=np.coi[me];
+ R.appr={...(op.appr||{})};for(const [id,a] of Object.entries(np.appr||{})){if(!a||typeof a!=="object")continue;const prev=R.appr[id];
+  if(a.who===me){const b=prev?{...prev}:{id,who:me,cyc:a.cyc,st:"draft",comp:{},self:{}};b.self=a.self||{};b.sc=String(a.sc||"").slice(0,800);
+   if(!prev||prev.st==="draft"||prev.st==="self")b.st="self";else if(prev.st==="mgr"&&a.st==="ack"){b.st="ack";b.ackAt=Date.now()}b.at=Date.now();R.appr[id]=b}
+  else if(below(a.who)){const b={...(prev||{}),...a,by:me,self:prev?.self||{},sc:prev?.sc||""};if(prev?.st==="ack")continue;R.appr[id]=b}}
+ if(mgr){R.tg={...(op.tg||{})};for(const [k,v] of Object.entries(np.tg||{})){const o=(op.tg||{})[k];if(JSON.stringify(o)===JSON.stringify(v))continue;R.tg[k]={...v,ok:0,by:me}}
+  R.man={...(op.man||{}),...(np.man||{})};const ids=new Set((op.cus||[]).map(c=>c.id));R.cus=[...(op.cus||[]).map(c=>(np.cus||[]).find(x=>x.id===c.id)||c),...(np.cus||[]).filter(c=>!ids.has(c.id))].slice(0,100)}
+ const seen=new Set((op.hist||[]).map(h=>h.at+"|"+h.by));R.hist=[...(np.hist||[]).filter(h=>h&&!seen.has(h.at+"|"+h.by)&&h.by===me).slice(0,20),...(op.hist||[])].slice(0,300);
+ return R}
 function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jlsub")return ((d.item||d.course||{}).t||"")+" · "+(d.st||"");if(c==="jsreq"||c==="jneed")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
 
 /* ---------- routes ---------- */
