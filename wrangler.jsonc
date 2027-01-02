@@ -1,0 +1,17 @@
+// JIDYAN server on Cloudflare. Guide (Arabic): cloudflare/README.md
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "jidyan-server",
+  "main": "cloudflare/worker.js",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  // wraps server/server.js before each deploy
+  "build": { "command": "node cloudflare/build.mjs" },
+  "durable_objects": { "bindings": [{ "name": "JIDYAN", "class_name": "JidyanServer" }] },
+  // never remove or rename this entry: the data belongs to this class
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JidyanServer"] }],
+  "vars": { "LIB_MAX_MB": "95", "STORAGE_MB": "1024" },
+  "observability": { "enabled": true }
+}

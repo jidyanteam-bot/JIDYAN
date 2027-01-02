@@ -222,7 +222,7 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
  if(p==="/api/m/user"&&M==="GET"){const un=norm(u.searchParams.get("u"));return send(res,200,{free:UNRE.test(un)&&!Object.values(DB.members).some(x=>x.user===un)})}
  if(p==="/api/m/pkg"&&M==="POST"){const mb=member(req,u);if(!mb)return E(res,401,"auth");const b=await body(req);
   if(b.kind!=="jidyan.pkg"||b.member?.id!==mb.id)return E(res,400,"bad package");
-  const id="k"+now().toString(36)+rid(3);DB.pkgs[id]={id,mid:mb.id,user:mb.user,at:now(),n:(b.items||[]).length,body:b};mb.last=now();
+  const id="k"+now().toString(36)+rid(3);DB.pkgs[id]={id,mid:mb.id,user:mb.user,at:now(),n:(b.items||[]).length};fs.writeFileSync(fileP("pkg/"+id),JSON.stringify(b));mb.last=now(); /* body kept in its own file so db.json stays small */
   audit("@"+mb.user,"m_send","pkgs",id,(b.items||[]).map(i=>i.k).join(",")||"profile","portal");persist();
   emit({t:"pkg",id},w=>w.kind==="staff"&&ptAllowed(w.pid));return send(res,200,{ok:true,id})}
  if(p==="/api/m/catalog"&&M==="GET"){return DB.catalog?send(res,200,DB.catalog):E(res,404,"none")}
@@ -243,8 +243,8 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
  if(p==="/api/pkgs"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");return send(res,200,Object.values(DB.pkgs).filter(k=>!k.done).map(({body,...k})=>k))}
  m=p.match(/^\/api\/pkgs\/([\w]+)\/(claim|done)$/);
  if(m&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");const k=DB.pkgs[m[1]];if(!k||k.done)return E(res,404,"none");
-  if(m[2]==="claim"){if(k.claim&&k.claim.uid!==w.u.id&&now()-k.claim.at<120000)return E(res,409,"claimed");k.claim={uid:w.u.id,at:now()};return send(res,200,k.body)}
-  k.done=now();k.by=w.u.id;const body_=k.body;delete k.body;audit(P(w.pid)?.n,"import","pkgs",k.id,"@"+k.user,w.app);persist();
+  if(m[2]==="claim"){if(k.claim&&k.claim.uid!==w.u.id&&now()-k.claim.at<120000)return E(res,409,"claimed");let kb=k.body;if(!kb)try{kb=JSON.parse(fs.readFileSync(fileP("pkg/"+k.id),"utf8"))}catch(e){return E(res,404,"none")}k.claim={uid:w.u.id,at:now()};return send(res,200,kb)}
+  k.done=now();k.by=w.u.id;delete k.body;fs.rm(fileP("pkg/"+k.id),{force:true},()=>{});audit(P(w.pid)?.n,"import","pkgs",k.id,"@"+k.user,w.app);persist();
   for(const [id,x] of Object.entries(DB.pkgs))if(x.done&&now()-x.done>30*864e5)delete DB.pkgs[id];return send(res,200,{ok:true})}
  if(p==="/api/catalog"&&M==="PUT"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");const b=await body(req);
   if(b.kind!=="jidyan.catalog")return E(res,400,"bad catalog");DB.catalog=b;persist();emit({t:"cat",at:b.at},cw=>cw.kind==="member"||cw.kind==="pub");return send(res,200,{ok:true})}
