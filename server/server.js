@@ -137,9 +137,40 @@ function pfGuard(w,op,np,people){const me=w.pid,R={...op},up=id=>(people.find(p=
  return R}
 function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jlsub")return ((d.item||d.course||{}).t||"")+" · "+(d.st||"");if(c==="jsreq"||c==="jneed")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
 
+/* ---------- backup ---------- */
+const BK={};
+function tarHead(name,size){const h=Buffer.alloc(512),o=(v,at,n)=>h.write(v.toString(8).padStart(n-1,"0")+"\0",at,"latin1");
+ h.write(name,0,100,"utf8");o(0o600,100,8);o(0,108,8);o(0,116,8);o(size,124,12);o(Math.floor(now()/1000),136,12);h.write("        ",148,"latin1");h.write("0",156,"latin1");h.write("ustar\x0000",257,"latin1");
+ let c=0;for(const b of h)c+=b;h.write(c.toString(8).padStart(6,"0")+"\0 ",148,"latin1");return h}
+/* db.json (without login sessions) + files/ + lib/: unpack into DATA_DIR of any JIDYAN server to restore */
+async function backup(res){const db=Buffer.from(JSON.stringify({...DB,sessions:{}}),"utf8"),L=[];
+ for(const d of ["files","lib"])for(const n of fs.readdirSync(path.join(DATA,d)))if(!/\.(part|tmp)$/.test(n))L.push({n:d+"/"+n,f:path.join(DATA,d,n),s:fs.statSync(path.join(DATA,d,n)).size});
+ const pad=n=>(512-n%512)%512,total=[db.length,...L.map(x=>x.s)].reduce((a,n)=>a+512+n+pad(n),1024);
+ let gone=false,wake=null;res.on("close",()=>{gone=true;if(wake)wake()});res.on("drain",()=>{if(wake)wake()});
+ const out=async b=>{if(gone)throw Error("gone");if(!res.write(b)&&!gone)await new Promise(ok=>{wake=ok});wake=null};
+ res.writeHead(200,{"Content-Type":"application/x-tar","Content-Length":total,"Content-Disposition":'attachment; filename="jidyan-backup-'+new Date().toISOString().slice(0,10)+'.tar"',"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"});
+ try{await out(tarHead("db.json",db.length));for(let i=0;i<db.length;i+=262144)await out(db.subarray(i,i+262144));if(pad(db.length))await out(Buffer.alloc(pad(db.length)));
+  for(const x of L){await out(tarHead(x.n,x.s));let n=0;if(x.s)for await(const c of fs.createReadStream(x.f,{start:0,end:x.s-1})){n+=c.length;await out(c)}
+   if(n!==x.s)throw Error("changed during backup: "+x.n);if(pad(n))await out(Buffer.alloc(pad(n)))}
+  await out(Buffer.alloc(1024));res.end()}
+ catch(e){if(!gone)console.error("backup stopped:",e.message);res.destroy()}} /* an incomplete download fails in the browser instead of looking finished */
+const BK_PAGE=`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>نسخة احتياطية — جديان</title>
+<style>body{font:17px/1.7 system-ui,sans-serif;margin:0;background:#f5f6f4;color:#1d2a26}main{max-width:420px;margin:0 auto;padding:32px 20px}h1{font-size:24px;margin:0 0 8px}label{display:block;margin:16px 0 4px}input{box-sizing:border-box;width:100%;padding:12px;font:inherit;border:1px solid #8b9892;border-radius:8px;background:#fff;color:inherit}button{width:100%;margin-top:22px;padding:13px;font:inherit;font-weight:600;border:0;border-radius:8px;background:#14614b;color:#fff}button:disabled{opacity:.6}#m{min-height:1.7em;margin-top:14px}</style>
+<main><h1>نسخة احتياطية</h1><p>ينزّل هذا كل بيانات السيرفر في ملف واحد. للمدير فقط.</p>
+<form id="f"><label for="u">اسم المستخدم</label><input id="u" autocomplete="username" autocapitalize="none" required><label for="p">كلمة المرور</label><input id="p" type="password" autocomplete="current-password" required><button id="b">تنزيل النسخة</button></form><p id="m" role="status"></p>
+<p>احفظ الملف في مكان خاص ولا ترسله لأحد: فيه بيانات الموظفين والأعضاء ومرفقاتهم.</p></main>
+<script>const $=i=>document.getElementById(i),ER={bad:"اسم المستخدم أو كلمة المرور غير صحيحة.",wait:"محاولات كثيرة. انتظر نصف دقيقة ثم أعد المحاولة.",notadmin:"هذا الحساب ليس حساب مدير.",pending:"الحساب لم يُعتمد بعد.",off:"الحساب موقوف."};
+$("f").onsubmit=async e=>{e.preventDefault();$("b").disabled=true;$("m").textContent="جارٍ التجهيز…";
+try{const q=(p,b,t)=>fetch(p,{method:"POST",headers:{"Content-Type":"application/json",...(t?{Authorization:"Bearer "+t}:{})},body:JSON.stringify(b)});
+const r=await q("/api/login",{u:$("u").value,pw:$("p").value,app:"admin"}),j=await r.json();if(!r.ok)throw ER[j.code]||"تعذّر الدخول.";
+const k=await q("/api/backup",{},j.tok),x=await k.json();await q("/api/logout",{},j.tok);if(!k.ok)throw "تعذّر تجهيز النسخة.";
+$("p").value="";$("m").textContent="بدأ التنزيل. تأكد من اكتماله في قائمة التنزيلات.";location.href="/api/backup?k="+x.k}
+catch(err){$("m").textContent=typeof err==="string"?err:"تعذّر الاتصال بالسيرفر. أعد المحاولة."}$("b").disabled=false}</script></html>`;
+
 /* ---------- routes ---------- */
 async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M=req.method;
  if(M==="OPTIONS")return send(res,204);
+ if(p==="/backup"&&M==="GET"){res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","X-Frame-Options":"DENY","Referrer-Policy":"no-referrer"});return res.end(BK_PAGE)}
  if(!p.startsWith("/api/"))return statik(p,res);
  const ip=(req.headers["x-forwarded-for"]||req.socket.remoteAddress||"").split(",")[0].trim();
  if(p==="/api/health")return send(res,200,{ok:true,name:"jidyan",setup:!Object.keys(DB.users).length,t:now()});
@@ -215,6 +246,12 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
     usr.st=b.st;if(b.st==="off")for(const [t,s] of Object.entries(DB.sessions))if(s.uid===usr.id)delete DB.sessions[t]}
    audit(by,"account","users",usr.id,usr.u+(b.pw!=null?" · password reset":"")+(b.st?" · "+b.st:""),w.app);persist();return send(res,200,{me:pub(usr)})}}
  if(p==="/api/audit"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!w.adm)return E(res,403,"forbidden");const n=Math.min(2000,+u.searchParams.get("n")||300);return send(res,200,DB.audit.slice(0,n))}
+
+ /* --- backup: an admin gets a short-lived key, then the browser downloads the whole data folder as one .tar --- */
+ if(p==="/api/backup"&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!w.adm)return E(res,403,"forbidden");
+  for(const [k,x] of Object.entries(BK))if(x.exp<now())delete BK[k];const k=rid(24);BK[k]={exp:now()+120000,uid:w.u.id};
+  audit(P(w.pid)?.n,"backup","","",w.u.u,w.app);persist();return send(res,200,{k})}
+ if(p==="/api/backup"&&M==="GET"){const x=BK[u.searchParams.get("k")||""],usr=x&&DB.users[x.uid];if(!x||x.exp<now()||usr?.st!=="active"||!isAdminP(usr.pid))return E(res,403,"forbidden");return backup(res)}
 
  /* --- documents --- */
  if(p==="/api/events"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");return sse(req,res,{kind:"staff",uid:w.u.id,get pid(){return DB.users[w.u.id]?.pid},get adm(){return isAdminP(DB.users[w.u.id]?.pid)},get u(){return DB.users[w.u.id]}})}

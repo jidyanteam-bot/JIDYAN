@@ -12,6 +12,11 @@
   "durable_objects": { "bindings": [{ "name": "JIDYAN", "class_name": "JidyanServer" }] },
   // never remove or rename this entry: the data belongs to this class
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JidyanServer"] }],
+  // pull requests are built as separate previews: each gets its own empty storage, never the real data
+  "previews": {
+    "durable_objects": { "bindings": [{ "name": "JIDYAN", "class_name": "JidyanServer" }] },
+    "vars": { "LIB_MAX_MB": "95", "STORAGE_MB": "1024" }
+  },
   "vars": { "LIB_MAX_MB": "95", "STORAGE_MB": "1024" },
   "observability": { "enabled": true }
 }
