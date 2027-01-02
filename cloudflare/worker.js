@@ -16,7 +16,8 @@ export class JidyanServer {
 
 export default {
   async fetch(request, env) {
-    if (!new URL(request.url).pathname.startsWith("/api/"))
+    const { pathname } = new URL(request.url);
+    if (!pathname.startsWith("/api/") && pathname !== "/backup")
       return new Response("JIDYAN server", { status: 404, headers: { "Content-Type": "text/plain" } });
     try {
       return await env.JIDYAN.get(env.JIDYAN.idFromName("main")).fetch(request);
