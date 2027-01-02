@@ -15,7 +15,11 @@ services:
     envVars:
       - key: DATA_DIR
         value: /var/data
+      # largest single library file (book/video) in MB
+      - key: LIB_MAX_MB
+        value: "1024"
     disk:
       name: jidyan-data
       mountPath: /var/data
-      sizeGB: 1
+      # holds the library (books, videos): raise it as the library grows
+      sizeGB: 20

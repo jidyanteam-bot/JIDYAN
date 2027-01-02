@@ -7,7 +7,9 @@
 const http=require("http"),fs=require("fs"),path=require("path"),crypto=require("crypto");
 const PORT=+process.env.PORT||8080,DATA=path.resolve(process.env.DATA_DIR||path.join(__dirname,"data")),WEB=path.join(__dirname,"web");
 const MAX_BODY=40*1024*1024,SES_TTL=30*24*3600e3;
-fs.mkdirSync(path.join(DATA,"files"),{recursive:true});
+/* library files (books, videos, audio) are streamed to DATA_DIR/lib, never held in memory; LIB_MAX_MB caps one file */
+const LIB=path.join(DATA,"lib"),LIB_MAX=(+process.env.LIB_MAX_MB||1024)*1024*1024;
+fs.mkdirSync(path.join(DATA,"files"),{recursive:true});fs.mkdirSync(LIB,{recursive:true});
 
 /* ---------- storage ---------- */
 const EMPTY=()=>({v:1,users:{},sessions:{},members:{},docs:{},pkgs:{},seq:{},audit:[],catalog:null});
@@ -61,7 +63,7 @@ function ptAllowed(pid){if(isAdminP(pid)||hasReports(pid))return true;
 const canCert=pid=>isAdminP(pid)||["issue","approve"].includes(P(pid)?.cert);
 
 /* ---------- HTTP plumbing ---------- */
-function send(res,code,obj,hdr){const b=obj===undefined?"":JSON.stringify(obj);res.writeHead(code,{"Content-Type":"application/json; charset=utf-8","Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"Authorization, Content-Type, X-App","Access-Control-Allow-Methods":"GET, POST, PUT, PATCH, DELETE, OPTIONS","Cache-Control":"no-store",...(hdr||{})});res.end(b)}
+function send(res,code,obj,hdr){const b=obj===undefined?"":JSON.stringify(obj);res.writeHead(code,{"Content-Type":"application/json; charset=utf-8","Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"Authorization, Content-Type, X-App, X-Name, Range","Access-Control-Expose-Headers":"Content-Range, Accept-Ranges, Content-Length","Access-Control-Allow-Methods":"GET, POST, PUT, PATCH, DELETE, OPTIONS","Cache-Control":"no-store",...(hdr||{})});res.end(b)}
 const E=(res,code,msg,extra)=>send(res,code,{error:msg,...(extra||{})});
 /* placement-test & mastery-quiz answer keys (jr_bank.json) and grading (jr_grade.js), shared with the apps */
 let JRB=null,jrGradeB=null;try{JRB=JSON.parse(fs.readFileSync(path.join(__dirname,"jr_bank.json"),"utf8"));jrGradeB=require("./jr_grade.js")}catch(e){JRB=null}
@@ -85,8 +87,15 @@ function canRead(w,c,id,d){if(!w||w.kind!=="staff")return false;const pid=w.pid;
   case "jstaff":return id===pid;
   case "jsreq":return !d||d.from===pid||above(pid,d.from);
   case "jneed":return !d||d.from===pid||isMgmt(pid);
+  case "jlsub":return !d||d.from===pid||above(pid,d.from)||ptAllowed(pid);
   case "jjoin":return false;
   default:return false}}
+/* trainers' lectures and courses: the author submits or withdraws; a portal manager other than the author decides */
+function lsubOk(pid,old,nw){if(nw===null)return !!old&&old.from===pid&&["new","revise"].includes(old.st);
+ if(nw.from===pid&&(!old||(old.from===pid&&["new","revise"].includes(old.st))))return nw.st==="new"&&!nw.dec;
+ return !!old&&old.st==="new"&&old.from!==pid&&nw.from===old.from&&ptAllowed(pid)&&["ok","revise","rejected"].includes(nw.st)}
+/* a library file already published in the portal catalogue */
+function libUsed(id){const pt=col("jportal").pt||{};return (pt.lib||[]).some(x=>x&&x.src&&x.src.id===id)}
 function readable(w,c,id,d){return canRead(w,c,id,d)}
 function canWrite(w,c,id,old,nw){const pid=w.pid;if(w.adm)return c!=="jjoin";
  switch(c){case "org":return true; /* non-admins cannot change people or identity — enforced in put() */
@@ -95,12 +104,14 @@ function canWrite(w,c,id,old,nw){const pid=w.pid;if(w.adm)return c!=="jjoin";
   case "jportal":return ptAllowed(pid);
   case "jstaff":return id===pid;
   case "jneed":return needOk(pid,old,nw);
+  case "jlsub":return lsubOk(pid,old,nw);
   case "jsreq":if(nw===null)return false;if(old&&old.from!==pid)return false;if(nw.from!==pid)return false;if(old&&old.st!=="new")return false;return ["new","cancel"].includes(nw.st);
   default:return false}}
 function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
  if(nw!==null&&(typeof nw!=="object"||Array.isArray(nw)))return [400,"bad doc"];
  if(!canWrite(w,c,id,old,nw))return [403,"forbidden"];
  if(c==="org"&&nw){nw={...nw};const o=old||{};if(!w.adm){["people","name","about","name_en","about_en","units","pos","jobs"].forEach(k=>{if(k in o)nw[k]=o[k];else delete nw[k]})}
+  if(!w.adm)nw.pf=pfGuard(w,o.pf||{},nw.pf||{},o.people||[]);
   nw.people=(nw.people||[]).map(p=>{const q={...p};delete q.pw;delete q.pinh;const usr=Object.values(DB.users).find(x=>x.pid===q.id);if(usr){q.no=usr.no;q.u=usr.u}else{delete q.u}return q})}
  if(nw===null)delete C[id];else C[id]={...nw,id:nw.id||id};
  const by=P(w.pid)?.n||w.u?.u||"";
@@ -110,7 +121,21 @@ function put(w,c,id,nw,app){const C=col(c),old=C[id]||null;
  emit({t:"doc",c,id,d},cw=>cw.kind==="staff"&&readable(cw,c,id,d||old));
  if(c==="org"||c==="jportal")emit({t:"acl"},cw=>cw.kind==="staff");
  return [200,d]}
-function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jsreq"||c==="jneed")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
+/* performance & governance: what a non-admin may change. Employees write their own self-appraisal,
+   acknowledgement and conflict-of-interest declaration; managers appraise people who report to them (directly or not);
+   a manager may propose targets and enter manual KPI values, but approval, management reviews, attestations,
+   the RACI matrix and snapshots stay with the administration. */
+function pfGuard(w,op,np,people){const me=w.pid,R={...op},up=id=>(people.find(p=>p.id===id)||{}).m,below=id=>{let x=up(id),g=0;while(x&&g++<80){if(x===me)return true;x=up(x)}return false},mgr=people.some(p=>p.m===me);
+ R.coi={...(op.coi||{})};if(np.coi&&np.coi[me])R.coi[me]=np.coi[me];
+ R.appr={...(op.appr||{})};for(const [id,a] of Object.entries(np.appr||{})){if(!a||typeof a!=="object")continue;const prev=R.appr[id];
+  if(a.who===me){const b=prev?{...prev}:{id,who:me,cyc:a.cyc,st:"draft",comp:{},self:{}};b.self=a.self||{};b.sc=String(a.sc||"").slice(0,800);
+   if(!prev||prev.st==="draft"||prev.st==="self")b.st="self";else if(prev.st==="mgr"&&a.st==="ack"){b.st="ack";b.ackAt=Date.now()}b.at=Date.now();R.appr[id]=b}
+  else if(below(a.who)){const b={...(prev||{}),...a,by:me,self:prev?.self||{},sc:prev?.sc||""};if(prev?.st==="ack")continue;R.appr[id]=b}}
+ if(mgr){R.tg={...(op.tg||{})};for(const [k,v] of Object.entries(np.tg||{})){const o=(op.tg||{})[k];if(JSON.stringify(o)===JSON.stringify(v))continue;R.tg[k]={...v,ok:0,by:me}}
+  R.man={...(op.man||{}),...(np.man||{})};const ids=new Set((op.cus||[]).map(c=>c.id));R.cus=[...(op.cus||[]).map(c=>(np.cus||[]).find(x=>x.id===c.id)||c),...(np.cus||[]).filter(c=>!ids.has(c.id))].slice(0,100)}
+ const seen=new Set((op.hist||[]).map(h=>h.at+"|"+h.by));R.hist=[...(np.hist||[]).filter(h=>h&&!seen.has(h.at+"|"+h.by)&&h.by===me).slice(0,20),...(op.hist||[])].slice(0,300);
+ return R}
+function summ(c,d){if(!d)return "";if(c==="jtasks")return (d.title||"")+(d.status?" · "+d.status:"");if(c==="jcerts")return (d.no||"")+" "+(d.trainee||"");if(c==="jlsub")return ((d.item||d.course||{}).t||"")+" · "+(d.st||"");if(c==="jsreq"||c==="jneed")return (d.title||"")+" · "+(d.st||"");if(c==="jstaff")return "profile";return ""}
 
 /* ---------- routes ---------- */
 async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M=req.method;
@@ -206,10 +231,40 @@ async function route(req,res){const u=new URL(req.url,"http://x"),p=u.pathname,M
  if(m&&M==="GET"){let o;try{o=JSON.parse(fs.readFileSync(fileP("pi/"+m[1]),"utf8"))}catch(e){return E(res,404,"none")}
   const mime=/^image\/(jpeg|png|webp|gif)$/.test(o.mime)?o.mime:"image/jpeg",buf=Buffer.from(o.b64||"","base64");
   res.writeHead(200,{"Content-Type":mime,"Content-Length":buf.length,"Cache-Control":"public, max-age=31536000, immutable","Access-Control-Allow-Origin":"*","X-Content-Type-Options":"nosniff"});return res.end(buf)}
+ /* --- library: large files uploaded by portal staff, read by members and staff (?tok= works for <video>/<a>) --- */
+ if(p==="/api/lib"&&M==="POST"){const w=staff(req,u);if(!w)return E(res,401,"auth");
+  const len=+req.headers["content-length"]||0;if(len>LIB_MAX)return E(res,413,"too large",{max:LIB_MAX});
+  let name="file";try{name=decodeURIComponent(String(req.headers["x-name"]||"file"))}catch(e){}name=name.replace(/[\u0000-\u001f\\/]/g,"_").slice(0,160)||"file";
+  const mime=String(req.headers["content-type"]||"application/octet-stream").split(";")[0].trim().slice(0,100),id=rid(12),tmp=path.join(LIB,id+".part");
+  return await new Promise(done=>{let n=0,bad=false;const out=fs.createWriteStream(tmp);
+   const fail=(code,msg)=>{if(bad)return;bad=true;out.destroy();fs.rm(tmp,{force:true},()=>{});if(!res.headersSent)E(res,code,msg,code===413?{max:LIB_MAX}:undefined);done()};
+   req.on("data",c=>{n+=c.length;if(n>LIB_MAX){req.unpipe(out);req.resume();fail(413,"too large")}});
+   req.on("aborted",()=>fail(400,"aborted"));out.on("error",()=>fail(500,"disk"));
+   out.on("finish",()=>{if(bad)return;if(!n){fs.rm(tmp,{force:true},()=>{});bad=true;E(res,400,"empty");return done()}
+    fs.renameSync(tmp,path.join(LIB,id));const meta={id,n:name,m:mime,s:n,at:now(),by:w.u.id,pid:w.pid};fs.writeFileSync(path.join(LIB,id+".json"),JSON.stringify(meta));
+    audit(w.u.u,"lib+","lib",id,name+" "+n,req.headers["x-app"]);persist();send(res,200,meta);done()});
+   req.pipe(out)})}
+ if(p==="/api/lib"&&M==="GET"){const w=staff(req,u);if(!w)return E(res,401,"auth");if(!ptAllowed(w.pid))return E(res,403,"forbidden");
+  const L=fs.readdirSync(LIB).filter(x=>x.endsWith(".json")).map(x=>{try{return JSON.parse(fs.readFileSync(path.join(LIB,x),"utf8"))}catch(e){return null}}).filter(Boolean);
+  let free=null;try{const st=fs.statfsSync(LIB);free=st.bavail*st.bsize}catch(e){}
+  return send(res,200,{files:L,total:L.reduce((a,x)=>a+x.s,0),free,max:LIB_MAX})}
+ m=p.match(/^\/api\/lib\/([a-f0-9]{24})$/);
+ if(m){const w=staff(req,u),mb=!w&&member(req,u);if(!w&&!mb)return E(res,401,"auth");const f=path.join(LIB,m[1]);let meta;try{meta=JSON.parse(fs.readFileSync(f+".json","utf8"))}catch(e){return E(res,404,"none")}
+  if(M==="DELETE"){if(!w||!(ptAllowed(w.pid)||(meta.pid&&meta.pid===w.pid&&!libUsed(m[1]))))return E(res,403,"forbidden");fs.rmSync(f,{force:true});fs.rmSync(f+".json",{force:true});audit(w.u.u,"lib-","lib",m[1],meta.n,req.headers["x-app"]);persist();return send(res,200,{ok:true})}
+  if(M!=="GET"&&M!=="HEAD")return E(res,405,"method");
+  const size=meta.s,safe=/^(application\/pdf|video\/[\w.+-]+|audio\/[\w.+-]+|image\/(png|jpeg|webp|gif))$/.test(meta.m)?meta.m:"application/octet-stream";
+  const H={"Content-Type":safe,"Accept-Ranges":"bytes","Access-Control-Allow-Origin":"*","Access-Control-Expose-Headers":"Content-Range, Accept-Ranges, Content-Length","Cache-Control":"private, max-age=86400","X-Content-Type-Options":"nosniff",
+   "Content-Disposition":(u.searchParams.get("dl")?"attachment":"inline")+"; filename*=UTF-8''"+encodeURIComponent(meta.n)};
+  const rg=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range||"");let a=0,b=size-1,code=200;
+  if(rg&&(rg[1]||rg[2])){if(rg[1]){a=+rg[1];if(rg[2])b=Math.min(+rg[2],size-1)}else{a=Math.max(0,size-(+rg[2]));}
+   if(a>b||a>=size){res.writeHead(416,{"Content-Range":"bytes */"+size,"Access-Control-Allow-Origin":"*"});return res.end()}code=206;H["Content-Range"]="bytes "+a+"-"+b+"/"+size}
+  H["Content-Length"]=b-a+1;res.writeHead(code,H);if(M==="HEAD")return res.end();
+  const rs=fs.createReadStream(f,{start:a,end:b});rs.on("error",()=>res.destroy());return rs.pipe(res)}
+
  /* --- files (attachments, photos) --- */
  m=p.match(/^\/api\/f\/(.+)$/);
  if(m){const key=decodeURIComponent(m[1]),w=staff(req,u),mb=!w&&member(req,u);
-  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(/^(rf|ph|pi)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
+  const allowed=()=>{if(!w)return false;if(w.adm)return true;if(key.startsWith("pi/")&&(M==="GET"||!fs.existsSync(fileP(key))))return true;if(/^(rf|ph|pi)\//.test(key))return ptAllowed(w.pid);const s=key.match(/^sr\/([\w.-]+)\//);if(s){const r=col("jsreq")[s[1]];return !r||r.from===w.pid||above(w.pid,r.from)}if(key.startsWith("sp/"))return true;return false};
   if(!w)return E(res,401,"auth");if(!allowed())return E(res,403,"forbidden");
   if(M==="GET"){try{return send(res,200,JSON.parse(fs.readFileSync(fileP(key),"utf8")))}catch(e){return E(res,404,"none")}}
   if(M==="PUT"){const b=await body(req);if(typeof b.b64!=="string")return E(res,400,"b64");fs.writeFileSync(fileP(key),JSON.stringify({name:String(b.name||"file").slice(0,160),mime:String(b.mime||""),b64:b.b64}));return send(res,200,{ok:true})}}
@@ -256,4 +311,6 @@ const MIME={".html":"text/html; charset=utf-8",".js":"text/javascript",".css":"t
 function statik(p,res){if(p==="/")p="/index.html";const f=path.join(WEB,path.normalize(p).replace(/^(\.\.[/\\])+/,""));
  if(!f.startsWith(WEB))return E(res,403,"no");fs.readFile(fs.existsSync(f)&&fs.statSync(f).isDirectory()?path.join(f,"index.html"):f,(e,b)=>{if(e){res.writeHead(404,{"Content-Type":"text/plain"});return res.end("JIDYAN server")}res.writeHead(200,{"Content-Type":MIME[path.extname(f)]||"application/octet-stream"});res.end(b)})}
 
-http.createServer((req,res)=>{route(req,res).catch(e=>{if(!res.headersSent)E(res,e.code===413?413:e.code===400?400:500,e.code?e.message:"server error");if(!e.code)console.error(e)})}).listen(PORT,()=>console.log("JIDYAN server on :"+PORT+" data="+DATA));
+const SRVR=http.createServer((req,res)=>{route(req,res).catch(e=>{if(!res.headersSent)E(res,e.code===413?413:e.code===400?400:500,e.code?e.message:"server error");if(!e.code)console.error(e)})});
+/* large library uploads over slow mobile links can take a long time */
+SRVR.requestTimeout=0;SRVR.headersTimeout=120e3;SRVR.listen(PORT,()=>console.log("JIDYAN server on :"+PORT+" data="+DATA));
